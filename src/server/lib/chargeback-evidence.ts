@@ -25,6 +25,9 @@ const STRIPE_FILE_TYPES: Record<string, string> = { jpg: 'image/jpeg', jpeg: 'im
 /** Stripe's limit for all evidence files on one dispute, together. */
 const MAX_TOTAL_BYTES = 4.5 * 1024 * 1024
 const MAX_TEXT = 18_000
+/** Stripe test mode only: sending exactly one of these as the statement makes
+ *  the test bank rule for or against us. */
+export const TEST_OUTCOME_WORDS = ['winning_evidence', 'losing_evidence']
 
 export interface EvidenceFile {
   /** `${bucket}:${path}` — what the page sends back to pick a file */
@@ -209,10 +212,13 @@ export interface SendEvidenceInput {
 export async function sendEvidence(input: SendEvidenceInput) {
   const dispute = await loadCase(input.disputeId)
   const text = input.text.trim()
-  if (text.length < 40) throw new DisputeError('Write a statement for the bank first (a few sentences at least)')
+  const sd = await stripe.disputes.retrieve(dispute.stripe_dispute_id as string)
+  // In Stripe's test mode these two exact statements decide the outcome, which
+  // is the only way to rehearse a won or lost chargeback
+  const rehearsal = !sd.livemode && TEST_OUTCOME_WORDS.includes(text)
+  if (text.length < 40 && !rehearsal) throw new DisputeError('Write a statement for the bank first (a few sentences at least)')
   if (text.length > MAX_TEXT) throw new DisputeError(`The statement is too long — keep it under ${MAX_TEXT.toLocaleString('en-GB')} characters`)
 
-  const sd = await stripe.disputes.retrieve(dispute.stripe_dispute_id as string)
   if (!stripeState(sd).canSend) {
     throw new DisputeError(sd.status === 'under_review'
       ? 'Evidence has already been submitted for this chargeback. The bank is reviewing it and Stripe takes no second submission.'

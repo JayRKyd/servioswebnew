@@ -93,7 +93,9 @@ export function ChargebackEvidence({ disputeId, caseOpen, onSent }: { disputeId:
   const stripeUrl = `https://dashboard.stripe.com/${st.livemode ? '' : 'test/'}disputes/${st.id}`
   const slotOf = (key: string) => (Object.entries(picked) as [Slot, string][]).find(([, k]) => k === key)?.[0] ?? ''
   const pickedCount = Object.keys(picked).length
-  const tooShort = text.trim().length < 40
+  // Stripe test mode: these exact statements make the test bank rule for or against us
+  const rehearsal = !st.livemode && ['winning_evidence', 'losing_evidence'].includes(text.trim())
+  const tooShort = text.trim().length < 40 && !rehearsal
   const tooLong = text.length > draft.maxText
   const daysLeft = st.dueBy ? Math.ceil((new Date(st.dueBy).getTime() - Date.now()) / 86_400_000) : null
 
@@ -209,6 +211,7 @@ export function ChargebackEvidence({ disputeId, caseOpen, onSent }: { disputeId:
           )}
           <p className="text-[11px] text-gray-400">
             To accept the chargeback instead (the customer keeps the money and the provider’s held share is reversed), do that in Stripe. Stripe’s dispute fee shows in the Stripe dashboard, not here.
+            {!st.livemode && <> Test mode: to rehearse an outcome, replace the whole statement with <code className="rounded bg-gray-100 px-1">winning_evidence</code> or <code className="rounded bg-gray-100 px-1">losing_evidence</code> and send it.</>}
           </p>
         </>
       )}
