@@ -2,6 +2,7 @@
 import { useCallback, useEffect, useState } from 'react'
 import Link from 'next/link'
 import { useParams } from 'next/navigation'
+import { ChargebackEvidence } from '@/components/admin/ChargebackEvidence'
 import {
   AlertTriangle, ArrowLeft, CheckCircle2, ChevronDown, ChevronUp, Clock, EyeOff, FileText, Lock,
   Mail, MessageSquare, Phone, Scale, Star, Users,
@@ -467,19 +468,9 @@ export default function AdminDisputeDetailPage() {
           {/* A chargeback is decided by the bank, which has already taken the
               money — the normal refund/release buttons would pay twice */}
           {d.open && d.source === 'chargeback' && (
-            <Card title="Bank chargeback">
-              <div className="space-y-3 text-sm text-gray-700">
-                <p>The customer’s bank has taken this payment back while it investigates. <strong>Don’t refund or release anything here</strong> — the bank decides, and this case closes by itself when Stripe reports the result.</p>
-                <ul className="list-disc space-y-1 pl-5 text-xs text-gray-600">
-                  <li><strong>To fight it:</strong> submit evidence in Stripe before the deadline in the report above — job photos, the booking chat and the customer’s confirmation are on this page.</li>
-                  <li><strong>To accept it:</strong> accept the dispute in Stripe. The customer keeps the money and the provider’s held share is reversed.</li>
-                  <li>If the bank rules for Servios, the hold lifts and the provider is paid as normal.</li>
-                  <li>Stripe charges a dispute fee on chargebacks; it shows in the Stripe dashboard, not here.</li>
-                </ul>
-                <a href={view.stripeDisputeId ? `https://dashboard.stripe.com/test/disputes/${view.stripeDisputeId}` : 'https://dashboard.stripe.com/test/disputes'} target="_blank" rel="noopener noreferrer"
-                  className="inline-flex items-center gap-1.5 rounded-xl bg-primary px-4 py-2 text-sm font-semibold text-white hover:bg-primary-dark">Open this dispute in Stripe</a>
-                <p className="text-[11px] text-gray-400">You can still message the provider and add internal notes on the thread.</p>
-              </div>
+            <Card title="Bank chargeback — evidence">
+              <ChargebackEvidence disputeId={d.id} caseOpen={d.open}
+                onSent={async msg => { setToast(msg); await load(); window.scrollTo({ top: 0, behavior: 'smooth' }) }} />
             </Card>
           )}
 
