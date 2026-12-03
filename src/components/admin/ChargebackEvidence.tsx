@@ -156,7 +156,7 @@ export function ChargebackEvidence({ disputeId, caseOpen, onSent }: { disputeId:
                       {f.kind === 'image' && f.url ? <img src={f.url} alt="" className="h-full w-full object-cover" /> : <FileText size={18} className="text-gray-400" />}
                     </a>
                     <div className="min-w-0 flex-1">
-                      <p className="truncate text-xs font-semibold text-gray-800">{f.label}</p>
+                      <p className="text-xs font-semibold leading-tight text-gray-800">{f.label}</p>
                       <p className="truncate text-[11px] text-gray-400">{f.name}</p>
                     </div>
                     {f.accepted ? (
