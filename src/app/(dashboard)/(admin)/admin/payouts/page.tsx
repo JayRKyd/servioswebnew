@@ -4,7 +4,7 @@ import Link from 'next/link'
 import { upheldProgress } from '@/lib/payout-terms'
 import { AlertTriangle, Banknote, CheckCircle2, ChevronDown, ChevronUp, Clock, Landmark, Lock, RefreshCw, Search, Wallet } from 'lucide-react'
 
-type PayoutState = 'held' | 'owed' | 'clearing' | 'paid_out' | 'refunded'
+type PayoutState = 'held' | 'owed' | 'clearing' | 'paid_out' | 'refunded' | 'charged_back'
 interface Row {
   paymentId: string; bookingId: string; bookingNumber: string | null; service: string | null; customerName: string
   scheduledDate: string | null; capturedAt: string | null; gross: number; refunded: number; commission: number; net: number
@@ -19,7 +19,7 @@ interface Provider {
   upheld: { at: string; jobsSince: number; jobsNeeded: number; daysSince: number; daysNeeded: number; cleared: boolean } | null
   owed: number; held: number; clearing: number; paidOut: number; payments: Row[]
 }
-interface Data { providers: Provider[]; totals: { owed: number; held: number; clearing: number; paidOut: number; commission: number; commissionAtRisk: number } }
+interface Data { providers: Provider[]; totals: { owed: number; held: number; clearing: number; paidOut: number; commission: number; commissionAtRisk: number; owedConnected: number }; balance: { available: number; pending: number } | null }
 
 const pounds = (p: number) => `£${(p / 100).toFixed(2)}`
 const day = (iso: string | null) => iso ? new Date(iso).toLocaleDateString('en-GB', { day: 'numeric', month: 'short', year: 'numeric' }) : '—'
@@ -29,6 +29,7 @@ const STATE: Record<PayoutState, { label: string; cls: string; icon: React.Eleme
   clearing: { label: 'Clearing', cls: 'bg-amber-50 text-amber-700', icon: Clock },
   paid_out: { label: 'Paid out', cls: 'bg-green-50 text-green-700', icon: Landmark },
   refunded: { label: 'Refunded', cls: 'bg-gray-100 text-gray-600', icon: Banknote },
+  charged_back: { label: 'Charged back', cls: 'bg-red-50 text-red-700', icon: Lock },
 }
 const CONNECT: Record<Provider['connect'], { label: string; cls: string }> = {
   active: { label: 'Bank connected', cls: 'bg-green-50 text-green-700 ring-green-200' },
@@ -48,6 +49,8 @@ export default function AdminPayoutsPage() {
   const [selected, setSelected] = useState<Record<string, boolean>>({})
   const [reference, setReference] = useState('')
   const [busy, setBusy] = useState(false)
+  // Moving money through Stripe always goes through a confirm step
+  const [confirmTransfer, setConfirmTransfer] = useState<{ profileId: string; ids: string[]; total: number } | null>(null)
 
   const load = useCallback(async () => {
     setLoading(true); setError(null)
@@ -75,11 +78,17 @@ export default function AdminPayoutsPage() {
     setBusy(true); setError(null)
     const res = await fetch('/api/admin/payouts', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ paymentIds: ids, method, reference }) })
     const json: any = await res.json().catch(() => ({}))
-    if (!res.ok) setError(json?.error ?? 'Release failed')
+    setConfirmTransfer(null)
+    if (!res.ok) setError(json?.error ?? 'Nothing was paid: the request failed. Try again.')
     else {
-      const done = json.results.filter((r: any) => !r.outcome.startsWith('skipped')).length
-      const skipped = json.results.filter((r: any) => r.outcome.startsWith('skipped')).map((r: any) => r.outcome).join('; ')
-      setToast(`${done} payment${done === 1 ? '' : 's'} ${method === 'manual' ? 'recorded as paid out' : 'released via Stripe'}${skipped ? ` · ${skipped}` : ''}.`)
+      const outcomes: string[] = json.results.map((r: any) => String(r.outcome))
+      const failed = Array.from(new Set(outcomes.filter(o => o.startsWith('failed')).map(o => o.replace(/^failed: /, ''))))
+      const skipped = Array.from(new Set(outcomes.filter(o => o.startsWith('skipped')).map(o => o.replace(/^skipped: /, ''))))
+      const done = outcomes.filter(o => !o.startsWith('failed') && !o.startsWith('skipped')).length
+      if (done > 0) setToast(`${done} payment${done === 1 ? '' : 's'} ${method === 'manual' ? 'recorded as paid out' : 'sent to the provider’s Stripe balance; they have been told'}${skipped.length ? `. Skipped: ${skipped.join('; ')}` : ''}.`)
+      else setToast(null)
+      if (failed.length) setError(`${done > 0 ? 'Some payments were not sent. ' : 'Nothing was sent. '}${failed.join(' ')}`)
+      else if (done === 0 && skipped.length) setError(`Nothing was sent: ${skipped.join('; ')}.`)
       setSelected({}); setReference('')
       await load()
     }
@@ -106,6 +115,16 @@ export default function AdminPayoutsPage() {
         </div>
       )}
 
+      {data?.balance && (
+        <div className={`flex flex-wrap items-center gap-x-4 gap-y-1 rounded-xl border px-4 py-2.5 text-xs ${data.totals.owedConnected > data.balance.available ? 'border-amber-300 bg-amber-50 text-amber-900' : 'border-gray-200 bg-white text-gray-600'}`}>
+          <span><span className="font-semibold text-gray-900">Servios Stripe balance:</span> {pounds(data.balance.available)} available{data.balance.pending !== 0 ? `, ${pounds(data.balance.pending)} pending` : ''}</span>
+          <span>Owed to providers with a connected bank: <span className="font-semibold text-gray-900">{pounds(data.totals.owedConnected)}</span></span>
+          {data.totals.owedConnected > data.balance.available && (
+            <span className="w-full font-medium">Transfers come out of the available balance. There isn’t enough to pay everyone owed through Stripe: add funds in Stripe, or pay by bank transfer and record it here.</span>
+          )}
+        </div>
+      )}
+
       {toast && <div className="flex items-start gap-2 rounded-xl border border-green-200 bg-green-50 px-4 py-3 text-sm text-green-800"><CheckCircle2 size={16} className="mt-0.5 shrink-0" /> {toast}</div>}
       {error && <div className="flex items-start gap-2 rounded-xl border border-red-200 bg-red-50 px-4 py-3 text-sm text-red-700"><AlertTriangle size={16} className="mt-0.5 shrink-0" /> {error}</div>}
 
@@ -121,7 +140,7 @@ export default function AdminPayoutsPage() {
       {selectedIds.length > 0 && (
         <div className="sticky top-2 z-10 flex flex-wrap items-center gap-3 rounded-2xl border border-primary/30 bg-white p-3 shadow-md">
           <p className="text-sm font-semibold text-gray-900">{selectedIds.length} payment{selectedIds.length === 1 ? '' : 's'} · {pounds(selectedTotal)}</p>
-          <input value={reference} onChange={e => setReference(e.target.value)} placeholder="Bank transfer reference (required)" className="min-w-[220px] flex-1 rounded-lg border border-gray-200 px-3 py-2 text-sm focus:outline-none focus:ring-2 focus:ring-primary" />
+          <input value={reference} onChange={e => setReference(e.target.value)} placeholder="Reference of the bank transfer you made (required)" className="min-w-[220px] flex-1 rounded-lg border border-gray-200 px-3 py-2 text-sm focus:outline-none focus:ring-2 focus:ring-primary" />
           <button disabled={busy || !reference.trim()} onClick={() => release('manual', selectedIds)} className="rounded-lg bg-primary px-4 py-2 text-sm font-semibold text-white hover:bg-primary-dark disabled:opacity-50">{busy ? 'Saving…' : 'Record as paid out'}</button>
           <button disabled={busy} onClick={() => setSelected({})} className="rounded-lg border border-gray-200 px-3 py-2 text-sm text-gray-600 hover:bg-gray-50">Clear</button>
         </div>
@@ -139,7 +158,13 @@ export default function AdminPayoutsPage() {
           {providers.map(p => {
             const expanded = open === p.profileId
             const c = CONNECT[p.connect]
-            const owedIds = p.payments.filter(r => r.state === 'owed').map(r => r.paymentId)
+            const owedRows = p.payments.filter(r => r.state === 'owed')
+            const owedIds = owedRows.map(r => r.paymentId)
+            // Ticked payments win; with nothing ticked the button means "everything owed"
+            const tickedRows = owedRows.filter(r => selected[r.paymentId])
+            const transferRows = tickedRows.length ? tickedRows : owedRows
+            const transferTotal = transferRows.reduce((n, r) => n + Math.max(0, r.net - r.held), 0)
+            const confirming = confirmTransfer?.profileId === p.profileId
             return (
               <div key={p.profileId} className="overflow-hidden rounded-2xl bg-white shadow-sm ring-1 ring-gray-100">
                 <button onClick={() => setOpen(expanded ? null : p.profileId)} className="flex w-full items-center gap-4 px-5 py-4 text-left hover:bg-gray-50/60">
@@ -169,7 +194,25 @@ export default function AdminPayoutsPage() {
                         <span>{owedIds.length} payment{owedIds.length === 1 ? '' : 's'} owed · {pounds(p.owed)}</span>
                         <div className="flex gap-2">
                           <button onClick={() => setSelected(s => ({ ...s, ...Object.fromEntries(owedIds.map(id => [id, true])) }))} className="rounded-lg border border-blue-200 bg-white px-2.5 py-1 font-semibold hover:bg-blue-50">Select all owed</button>
-                          {p.connect === 'active' && <button disabled={busy} onClick={() => release('stripe', owedIds)} className="rounded-lg bg-blue-700 px-2.5 py-1 font-semibold text-white hover:bg-blue-800 disabled:opacity-50">Transfer via Stripe</button>}
+                          {p.connect === 'active' && !confirming && (
+                            <button disabled={busy} onClick={() => setConfirmTransfer({ profileId: p.profileId, ids: transferRows.map(r => r.paymentId), total: transferTotal })}
+                              className="rounded-lg bg-blue-700 px-2.5 py-1 font-semibold text-white hover:bg-blue-800 disabled:opacity-50">
+                              {tickedRows.length ? `Transfer ${tickedRows.length} ticked via Stripe…` : `Transfer all ${owedRows.length} via Stripe…`}
+                            </button>
+                          )}
+                        </div>
+                      </div>
+                    )}
+                    {confirming && confirmTransfer && (
+                      <div className="border-y border-amber-200 bg-amber-50 px-5 py-3 text-xs text-amber-900">
+                        <p className="text-sm font-semibold">Send {pounds(confirmTransfer.total)} to {p.name} through Stripe?</p>
+                        <p className="mt-0.5">
+                          {confirmTransfer.ids.length} payment{confirmTransfer.ids.length === 1 ? '' : 's'} ({transferRows.map(r => r.bookingNumber).filter(Boolean).join(', ')}). This moves real money from the Servios Stripe balance to their Stripe balance now, and it clears to their bank after their {p.payoutDelayDays}-day delay. It can’t be undone from here.
+                          {data?.balance && confirmTransfer.total > data.balance.available && <strong> The Stripe balance only has {pounds(data.balance.available)} available, so this is likely to fail.</strong>}
+                        </p>
+                        <div className="mt-2 flex gap-2">
+                          <button disabled={busy} onClick={() => release('stripe', confirmTransfer.ids)} className="rounded-lg bg-amber-600 px-3 py-1.5 font-semibold text-white hover:bg-amber-700 disabled:opacity-50">{busy ? 'Sending…' : `Yes, send ${pounds(confirmTransfer.total)}`}</button>
+                          <button disabled={busy} onClick={() => setConfirmTransfer(null)} className="rounded-lg border border-amber-300 px-3 py-1.5 font-medium hover:bg-amber-100">Cancel</button>
                         </div>
                       </div>
                     )}
@@ -198,11 +241,12 @@ export default function AdminPayoutsPage() {
                               </td>
                               <td className="hidden px-3 py-3 text-gray-500 md:table-cell">{day(r.capturedAt)}</td>
                               <td className="px-3 py-3 text-right font-semibold text-gray-900">{pounds(r.net)}</td>
-                              <td className="hidden px-3 py-3 text-right text-xs text-gray-500 lg:table-cell">{pounds(r.gross)}{r.refunded ? ` − ${pounds(r.refunded)}` : ''} − {pounds(r.commission)}{r.chargeback && <span className="block text-[11px] text-red-600">fee not counted while charged back</span>}</td>
+                              <td className="hidden px-3 py-3 text-right text-xs text-gray-500 lg:table-cell">{pounds(r.gross)}{r.refunded ? ` − ${pounds(r.refunded)}${r.state === 'charged_back' ? ' (bank)' : ''}` : ''}{r.commission > 0 ? ` − ${pounds(r.commission)}` : ''}{r.chargeback && <span className="block text-[11px] text-red-600">fee not counted while charged back</span>}</td>
                               <td className="px-5 py-3 text-right">
                                 <span className={`inline-flex items-center gap-1 rounded-full px-2 py-0.5 text-[11px] font-semibold ${s.cls}`}><Icon size={11} /> {s.label}</span>
                                 <p className="mt-0.5 text-[11px] text-gray-400">
                                   {r.state === 'held' && r.disputeNumber ? <Link href="/admin/disputes" className="hover:underline">{pounds(r.held)} · {r.chargeback ? 'chargeback ' : ''}{r.disputeNumber}</Link>
+                                    : r.state === 'charged_back' ? <Link href="/admin/disputes" className="hover:underline">bank took it back{r.disputeNumber ? ` · ${r.disputeNumber}` : ''}</Link>
                                     : r.state === 'clearing' ? `bank ${day(r.clearsOn)}`
                                     : r.state === 'paid_out' ? (r.payoutMethod === 'manual' ? `ref ${r.payoutReference ?? '—'} · ${day(r.releasedAt)}` : `Stripe · ${day(r.releasedAt)}`)
                                     : ''}

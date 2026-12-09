@@ -96,6 +96,18 @@ connect.post('/onboard', async (c) => {
     }
   }
 
+  // Stripe asks every business for a website. A tradesperson's Servios
+  // profile is theirs, so fill it in for them (they can change it in Stripe).
+  try {
+    const site = (process.env.WEB_URL?.trim() || c.req.header('origin') || new URL(c.req.url).origin).replace(/\/$/, '')
+    const current = await stripe.accounts.retrieve(accountId)
+    if (!current.business_profile?.url && !current.details_submitted && /^https:\/\//.test(site)) {
+      await stripe.accounts.update(accountId, { business_profile: { url: `${site}/providers/${userId}`, product_description: 'Trade services booked and paid for through the Servios marketplace.' } })
+    }
+  } catch (e) {
+    console.error('prefilling the Stripe website failed (onboarding continues):', e)
+  }
+
   // Always regenerate the onboarding link (links expire after a few minutes)
   // Send the provider back to the site they started from. WEB_URL isn't set
   // on every deployment, and the old localhost fallback stranded providers

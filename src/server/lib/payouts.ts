@@ -1,4 +1,8 @@
+import Stripe from 'stripe'
 import { supabase } from '../db/client'
+import { stripe } from './stripe'
+import { sendEmail } from './notifications'
+import { renderNotificationEmail, greetingFor, escapeHtml, poundsFromCents, ukDate } from './email-templates'
 import { getSettings } from './settings'
 import { syncProviderShare, payoutTermsFor, PAYMENT_COLUMNS, type PayoutDelayReason } from './payments'
 import { OPEN_STATUSES } from './disputes'
@@ -11,7 +15,21 @@ import { OPEN_STATUSES } from './disputes'
  *   paid_out  — reached the provider (Stripe payout past clearing, or a
  *               manual payout the team recorded)
  */
-export type PayoutState = 'held' | 'owed' | 'clearing' | 'paid_out' | 'refunded'
+export type PayoutState = 'held' | 'owed' | 'clearing' | 'paid_out' | 'refunded' | 'charged_back'
+
+/** What Servios has in Stripe right now. A transfer to a provider comes out
+ *  of "available", so this is what limits "Transfer via Stripe". */
+export async function platformBalance(): Promise<{ available: number; pending: number } | null> {
+  if (!process.env.STRIPE_SECRET_KEY?.trim()) return null
+  try {
+    const b = await stripe.balance.retrieve()
+    const gbp = (list: { amount: number; currency: string }[]) => list.filter(x => x.currency === 'gbp').reduce((n, x) => n + x.amount, 0)
+    return { available: gbp(b.available), pending: gbp(b.pending) }
+  } catch (e) {
+    console.error('balance lookup failed:', e)
+    return null
+  }
+}
 
 export interface PayoutRow {
   paymentId: string
@@ -58,16 +76,19 @@ export interface ProviderPayouts {
   payments: PayoutRow[]
 }
 
-export async function loadPayouts(): Promise<{ providers: ProviderPayouts[]; totals: { owed: number; held: number; clearing: number; paidOut: number; commission: number; commissionAtRisk: number } }> {
+export async function loadPayouts(): Promise<{ providers: ProviderPayouts[]; totals: { owed: number; held: number; clearing: number; paidOut: number; commission: number; commissionAtRisk: number; owedConnected: number }; balance: { available: number; pending: number } | null }> {
   const settings = await getSettings()
-  const [{ data: payments, error }, { data: disputes }] = await Promise.all([
+  const [{ data: payments, error }, { data: disputes }, { data: lostCb }, balance] = await Promise.all([
     supabase.from('payments')
       .select(`${PAYMENT_COLUMNS}, payout_method, payout_reference, released_by, booking:bookings!inner(id, booking_number, provider_id, customer_id, scheduled_date, service:services(title))`)
       .in('payment_status', ['succeeded', 'partially_refunded', 'refunded'])
       .order('captured_at', { ascending: false })
       .limit(1000),
     supabase.from('disputes').select('booking_id, dispute_number, held_amount, source').in('status', OPEN_STATUSES as unknown as string[]),
+    supabase.from('disputes').select('booking_id, dispute_number').eq('resolution_type', 'chargeback_lost'),
+    platformBalance(),
   ])
+  const lostByBooking: Record<string, string> = Object.fromEntries((lostCb ?? []).map(d => [d.booking_id, d.dispute_number]))
   if (error) throw error
 
   const holdByBooking: Record<string, { amount: number; number: string; chargeback: boolean }> = {}
@@ -111,7 +132,7 @@ export async function loadPayouts(): Promise<{ providers: ProviderPayouts[]; tot
     }
   }
 
-  const totals = { owed: 0, held: 0, clearing: 0, paidOut: 0, commission: 0, commissionAtRisk: 0 }
+  const totals = { owed: 0, held: 0, clearing: 0, paidOut: 0, commission: 0, commissionAtRisk: 0, owedConnected: 0 }
   for (const p of (payments ?? []) as any[]) {
     const prov = byProvider[p.booking?.provider_id]
     if (!prov) continue
@@ -123,11 +144,16 @@ export async function loadPayouts(): Promise<{ providers: ProviderPayouts[]; tot
     const held = Math.min(hold?.amount ?? 0, net)
     const transferred = Number(p.transferred_amount ?? 0) - Number(p.reversed_amount ?? 0)
     const connected = prov.connect === 'active'
-    const clearsOn = p.captured_at ? new Date(new Date(p.captured_at).getTime() + prov.payoutDelayDays * 86_400_000) : null
+    // The clearing delay runs from when the money reached the provider's
+    // Stripe balance — for someone who connected their bank later, that is
+    // the transfer date, not the day the customer paid
+    const clearingFrom = [p.captured_at, p.released_at].filter(Boolean).map((x: string) => new Date(x).getTime())
+    const clearsOn = clearingFrom.length ? new Date(Math.max(...clearingFrom) + prov.payoutDelayDays * 86_400_000) : null
+    const lostNumber = lostByBooking[p.booking_id] ?? null
     const manual = !!p.payout_method && p.payout_method !== 'stripe'
 
     let state: PayoutState
-    if (net <= 0 && refunded >= gross) state = 'refunded'
+    if (net <= 0 && refunded >= gross) state = lostNumber ? 'charged_back' : 'refunded'
     else if (held > 0) state = 'held'
     else if (manual) state = 'paid_out'
     else if (connected && transferred >= net && net > 0) state = clearsOn && clearsOn.getTime() > Date.now() ? 'clearing' : 'paid_out'
@@ -139,7 +165,7 @@ export async function loadPayouts(): Promise<{ providers: ProviderPayouts[]; tot
       scheduledDate: p.booking?.scheduled_date ?? null, capturedAt: p.captured_at ?? null,
       gross, refunded, commission, net, held, transferred,
       releasedAt: p.released_at ?? null, payoutMethod: p.payout_method ?? null, payoutReference: p.payout_reference ?? null,
-      clearsOn: clearsOn?.toISOString() ?? null, state, disputeNumber: hold?.number ?? null, chargeback: !!hold?.chargeback,
+      clearsOn: clearsOn?.toISOString() ?? null, state, disputeNumber: hold?.number ?? lostNumber, chargeback: !!hold?.chargeback,
     }
     prov.payments.push(row)
     // The bank has taken a charged-back payment away, so its commission is not
@@ -148,7 +174,7 @@ export async function loadPayouts(): Promise<{ providers: ProviderPayouts[]; tot
     else totals.commission += commission
     const free = Math.max(0, net - held)
     if (state === 'held') { prov.held += held; totals.held += held; prov.owed += free; totals.owed += free }
-    else if (state === 'owed') { prov.owed += net; totals.owed += net }
+    else if (state === 'owed') { prov.owed += net; totals.owed += net; if (connected) totals.owedConnected += net }
     else if (state === 'clearing') { prov.clearing += net; totals.clearing += net }
     else if (state === 'paid_out') { prov.paidOut += net; totals.paidOut += net }
   }
@@ -156,7 +182,33 @@ export async function loadPayouts(): Promise<{ providers: ProviderPayouts[]; tot
   const providers = Object.values(byProvider)
     .filter(p => p.payments.length > 0)
     .sort((a, b) => (b.owed + b.held) - (a.owed + a.held) || a.name.localeCompare(b.name))
-  return { providers, totals }
+  return { providers, totals, balance }
+}
+
+/** Tell a provider that money owed from earlier jobs has now been sent to
+ *  their Stripe balance (someone who connected their bank after doing jobs). */
+async function notifyTransferred(providerProfileId: string, movedPence: number, jobs: number) {
+  const { data: pp } = await supabase.from('provider_profiles').select('user_id, first_name, payout_delay_days').eq('id', providerProfileId).maybeSingle()
+  if (!pp?.user_id) return
+  const amount = poundsFromCents(movedPence)
+  const delay = Number(pp.payout_delay_days ?? 7)
+  const arrives = ukDate(new Date(Date.now() + delay * 86_400_000).toISOString().slice(0, 10))
+  await supabase.from('notifications').insert({
+    user_id: pp.user_id, notification_type: 'payout_transferred',
+    title: `${amount} sent to your Stripe balance`,
+    body: `Payment for ${jobs} earlier job${jobs === 1 ? '' : 's'} is on its way. It clears to your bank around ${arrives}.`,
+    data: { href: '/provider/earnings' },
+  })
+  const { data: u } = await supabase.auth.admin.getUserById(pp.user_id)
+  if (!u?.user?.email) return
+  await sendEmail(u.user.email, `${amount} is on its way to your bank`, renderNotificationEmail({
+    tone: 'success', badge: 'Payment', greeting: greetingFor(pp.first_name),
+    heading: `${amount} sent to your Stripe balance`,
+    body: `Servios has sent you the money owed for ${jobs} job${jobs === 1 ? '' : 's'} you completed before your bank was connected. It is in your Stripe balance now and clears to your bank around <strong>${escapeHtml(arrives)}</strong>, after the ${delay}-day clearing period.`,
+    details: [{ label: 'Amount', value: amount }, { label: 'Jobs covered', value: String(jobs) }, { label: 'Clears to bank', value: escapeHtml(arrives) }],
+    ctaLabel: 'View earnings', ctaPath: '/provider/earnings',
+    preheader: `${amount} for ${jobs} earlier job${jobs === 1 ? '' : 's'}, clearing around ${arrives}`,
+  }))
 }
 
 /** Record that the team paid the provider for these payments (bank transfer
@@ -165,6 +217,7 @@ export async function releasePayments(opts: { paymentIds: string[]; actorId: str
   const { data: rows, error } = await supabase.from('payments').select(`${PAYMENT_COLUMNS}, payout_method, booking:bookings(booking_id:id, provider_id)`).in('id', opts.paymentIds)
   if (error) throw error
   const results: { paymentId: string; outcome: string }[] = []
+  const moved: Record<string, { pence: number; jobs: number }> = {}
   for (const p of (rows ?? []) as any[]) {
     if (!['succeeded', 'partially_refunded'].includes(p.payment_status)) { results.push({ paymentId: p.id, outcome: `skipped: payment is ${p.payment_status}` }); continue }
     if (p.payout_method && p.payout_method !== 'stripe') { results.push({ paymentId: p.id, outcome: 'already recorded as paid out' }); continue }
@@ -172,8 +225,27 @@ export async function releasePayments(opts: { paymentIds: string[]; actorId: str
     if (open && !opts.overrideHold) { results.push({ paymentId: p.id, outcome: `skipped: open dispute ${open.dispute_number}` }); continue }
 
     if (opts.method === 'stripe') {
-      const sync = await syncProviderShare(p.id)
-      results.push({ paymentId: p.id, outcome: sync.mode === 'stripe' ? `transferred ${sync.moved}p (net ${sync.net}p)` : `no Stripe account — ${sync.mode}` })
+      try {
+        const sync = await syncProviderShare(p.id)
+        if (sync.mode === 'stripe' && sync.moved > 0) {
+          const pid = (p.booking as any)?.provider_id as string | undefined
+          if (pid) { moved[pid] = moved[pid] ?? { pence: 0, jobs: 0 }; moved[pid].pence += sync.moved; moved[pid].jobs += 1 }
+          results.push({ paymentId: p.id, outcome: `transferred £${(sync.moved / 100).toFixed(2)}` })
+        } else if (sync.mode === 'stripe') {
+          results.push({ paymentId: p.id, outcome: 'skipped: already transferred' })
+        } else {
+          results.push({ paymentId: p.id, outcome: 'skipped: this provider has no connected bank account — use “Record as paid out”' })
+        }
+      } catch (e) {
+        if (!(e instanceof Stripe.errors.StripeError)) throw e
+        const need = Math.max(0, Number(p.provider_payout_amount ?? 0) - (Number(p.transferred_amount ?? 0) - Number(p.reversed_amount ?? 0)))
+        if (e.code === 'balance_insufficient') {
+          const bal = await platformBalance()
+          results.push({ paymentId: p.id, outcome: `failed: Servios’s Stripe balance is too low. This transfer needs £${(need / 100).toFixed(2)} and £${((bal?.available ?? 0) / 100).toFixed(2)} is available${bal && bal.pending > 0 ? ` (£${(bal.pending / 100).toFixed(2)} more is still pending)` : ''}. Add funds to the Stripe balance, or pay by bank transfer and use “Record as paid out”.` })
+        } else {
+          results.push({ paymentId: p.id, outcome: `failed: Stripe refused the transfer — ${e.message}` })
+        }
+      }
       continue
     }
     await supabase.from('payments').update({
@@ -183,6 +255,9 @@ export async function releasePayments(opts: { paymentIds: string[]; actorId: str
       released_by: opts.actorId,
     }).eq('id', p.id)
     results.push({ paymentId: p.id, outcome: 'recorded as paid out manually' })
+  }
+  for (const [providerProfileId, m] of Object.entries(moved)) {
+    try { await notifyTransferred(providerProfileId, m.pence, m.jobs) } catch (e) { console.error('transfer notification failed:', e) }
   }
   return results
 }

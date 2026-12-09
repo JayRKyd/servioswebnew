@@ -515,8 +515,9 @@ export default function ProviderBookingDetailPage() {
                 }
                 updateStatus('in_progress')
               }}
-              disabled={acting}
-              className="w-full rounded-xl bg-primary px-5 py-3 text-sm font-semibold text-white hover:bg-primary-dark disabled:opacity-50 sm:w-auto sm:flex-1">{acting ? 'Saving…' : 'Start job'}</button>
+              disabled={acting || !paidUp}
+              title={!paidUp ? 'Available once the customer has authorised payment' : undefined}
+              className="w-full rounded-xl bg-primary px-5 py-3 text-sm font-semibold text-white hover:bg-primary-dark disabled:cursor-not-allowed disabled:opacity-50 sm:w-auto sm:flex-1">{acting ? 'Saving…' : paidUp ? 'Start job' : 'Start job (waiting for payment)'}</button>
           )}
           {booking.status === 'in_progress' && !confirmingComplete && (
             <button

@@ -164,7 +164,7 @@ export default function CustomerBookingDetailPage() {
   // Set once Stripe has an intent for this booking — renders the card form
   const [checkout, setCheckout] = useState<{ clientSecret: string; paymentId: string } | null>(null)
   // An open problem report freezes confirmation — support decides instead
-  const [disputeState, setDisputeState] = useState({ hasOpenDispute: false, canReport: false })
+  const [disputeState, setDisputeState] = useState<{ hasOpenDispute: boolean; canReport: boolean; nothingHeld?: boolean }>({ hasOpenDispute: false, canReport: false })
   const [openReport, setOpenReport] = useState(false)
   const [showReview, setShowReview] = useState(false)
   const [showClaim, setShowClaim] = useState(false)
@@ -296,9 +296,14 @@ export default function CustomerBookingDetailPage() {
   async function handleCancel() {
     setCancelling(true)
     const { data: { user: me } } = await supabase.auth.getUser()
-    await supabase.from('bookings').update({ status: 'cancelled', cancelled_at: new Date().toISOString(), cancelled_by: me?.id ?? null }).eq('id', id)
+    const { error: cancelError } = await supabase.from('bookings').update({ status: 'cancelled', cancelled_at: new Date().toISOString(), cancelled_by: me?.id ?? null }).eq('id', id)
+    if (cancelError) { setCancelling(false); setPendingAction(null); return }
     router.refresh()
-    setBooking((b: any) => ({ ...b, status: 'cancelled' }))
+    setBooking((b: any) => ({ ...b, status: 'cancelled', payment_status: b?.payment_status === 'authorized' ? 'unpaid' : b?.payment_status }))
+    // The card hold is released as part of the cancellation — don't leave
+    // "held in escrow" on screen until the next reload
+    setPayment((p: any) => p && p.payment_status === 'authorized' ? { ...p, payment_status: 'cancelled' } : p)
+    setCheckout(null)
     setCancelling(false)
     setPendingAction(null)
   }
@@ -428,6 +433,32 @@ export default function CustomerBookingDetailPage() {
               const ps = payment?.payment_status
               // An open problem report freezes everything — say so instead of
               // "released" sitting above "on hold" (client Round 6 #10)
+              // Cancelled or declined: nothing is held any more
+              if (['cancelled', 'rejected'].includes(booking.status) && !['refunded', 'partially_refunded', 'succeeded'].includes(ps)) {
+                return (
+                  <div className="rounded-lg bg-gray-50 border border-gray-200 px-4 py-3 flex items-start gap-3">
+                    <Lock size={16} className="mt-0.5 shrink-0 text-gray-400" />
+                    <div>
+                      <p className="text-[13px] font-semibold text-gray-700">Nothing charged</p>
+                      <p className="text-[12px] text-gray-500 mt-0.5">
+                        {ps === 'cancelled' ? 'The hold on your card has been released. A pending amount can take a few days to disappear from your statement.' : 'No payment was taken for this booking.'}
+                      </p>
+                    </div>
+                  </div>
+                )
+              }
+              // "Put it right" asks for no money, so nothing is on hold
+              if (disputeState.hasOpenDispute && disputeState.nothingHeld) {
+                return (
+                  <div className="rounded-lg bg-amber-50 border border-amber-200 px-4 py-3 flex items-start gap-3">
+                    <Lock size={16} className="mt-0.5 shrink-0 text-amber-600" />
+                    <div>
+                      <p className="text-[13px] font-semibold text-amber-900">Problem reported — provider asked to put it right</p>
+                      <p className="text-[12px] text-amber-700 mt-0.5">You haven’t asked for money back, so no payment is on hold. If it isn’t sorted, say so on the case below and you can ask for a refund.</p>
+                    </div>
+                  </div>
+                )
+              }
               if (disputeState.hasOpenDispute) {
                 return (
                   <div className="rounded-lg bg-amber-50 border border-amber-200 px-4 py-3 flex items-start gap-3">

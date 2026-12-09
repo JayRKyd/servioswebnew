@@ -120,7 +120,7 @@ export function DisputePanel({ bookingId, totalPence, openForm, onFormClosed, on
   openForm?: boolean
   onFormClosed?: () => void
   /** Lets the page hide Confirm/Pay while a case is open. */
-  onState?: (s: { hasOpenDispute: boolean; canReport: boolean; chargeback?: boolean; heldPence?: number }) => void
+  onState?: (s: { hasOpenDispute: boolean; canReport: boolean; chargeback?: boolean; heldPence?: number; nothingHeld?: boolean }) => void
   /** Changes when the booking does (status / confirmation / payment) so eligibility is re-fetched. */
   refreshKey?: string
 }) {
@@ -147,7 +147,7 @@ export function DisputePanel({ bookingId, totalPence, openForm, onFormClosed, on
     const json: any = await res.json().catch(() => null)
     if (res.ok && json) {
       setData(json)
-      onState?.({ hasOpenDispute: !!json.view?.dispute?.open, canReport: !!json.eligibility?.allowed, chargeback: json.view?.dispute?.source === 'chargeback', heldPence: Number(json.view?.dispute?.heldAmount ?? 0) })
+      onState?.({ hasOpenDispute: !!json.view?.dispute?.open, canReport: !!json.eligibility?.allowed, chargeback: json.view?.dispute?.source === 'chargeback', heldPence: Number(json.view?.dispute?.heldAmount ?? 0), nothingHeld: json.view?.dispute?.desiredOutcome === 'redo' })
     }
     setLoading(false)
     // eslint-disable-next-line react-hooks/exhaustive-deps

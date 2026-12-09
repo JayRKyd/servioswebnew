@@ -108,11 +108,27 @@ export async function middleware(request: NextRequest) {
   )
 
   let user = null
+  let authTimedOut = false
   try {
-    const { data } = await supabase.auth.getUser()
-    user = data.user
+    // Give the sign-in check a few seconds. Without a limit a slow reply held
+    // the whole request until the platform cut it off with a 504.
+    const result = await Promise.race([
+      supabase.auth.getUser(),
+      new Promise<'timeout'>(resolve => setTimeout(() => resolve('timeout'), 6000)),
+    ])
+    if (result === 'timeout') authTimedOut = true
+    else user = result.data.user
   } catch {
     // Supabase unreachable — treat as unauthenticated so middleware doesn't crash
+  }
+
+  // We don't know who this is yet: for a protected page, ask the browser to
+  // try again in a moment rather than bounce a signed-in person to the login
+  if (authTimedOut && !isPublicRoute(pathname)) {
+    return new NextResponse(
+      '<!doctype html><html lang="en"><head><meta charset="utf-8"><meta http-equiv="refresh" content="2"><meta name="viewport" content="width=device-width,initial-scale=1"><title>Servios</title></head><body style="font-family:system-ui,sans-serif;display:flex;min-height:100vh;align-items:center;justify-content:center;margin:0;color:#374151"><p>Taking a little longer than usual… retrying.</p></body></html>',
+      { status: 503, headers: { 'content-type': 'text/html; charset=utf-8', 'retry-after': '2', 'cache-control': 'no-store' } },
+    )
   }
 
   // Not authenticated

@@ -112,7 +112,10 @@ export default function ProviderEarningsPage() {
         const held = heldByBooking[p.booking_id] ?? 0
         const transferred = Number(p.transferred_amount ?? 0) - Number(p.reversed_amount ?? 0)
         const paidOutManually = !!p.payout_method && p.payout_method !== 'stripe'
-        const clearsOn = p.captured_at ? new Date(new Date(p.captured_at).getTime() + delayDays * 86_400_000) : null
+        // Clearing runs from when the money reached the Stripe balance: for
+        // jobs done before the bank was connected that is the transfer date
+        const from = [p.captured_at, p.released_at].filter(Boolean).map((x: string) => new Date(x).getTime())
+        const clearsOn = from.length ? new Date(Math.max(...from) + delayDays * 86_400_000) : null
         let state: PayoutState
         if (net <= 0 && refunded >= gross) state = 'refunded'
         else if (held > 0) state = 'held'
@@ -213,7 +216,7 @@ export default function ProviderEarningsPage() {
           hint={connected ? 'captured, not yet transferred' : 'paid out by the Servios team'} />
         <Stat label={connected ? 'Clearing to bank' : 'On hold'} value={connected ? totals.clearing : totals.held} icon={connected ? Clock : Lock} tone={connected ? 'amber' : 'red'}
           hint={connected ? `${delayDays}-day clearing period` : heldWhy} />
-        <Stat label="Paid out" value={totals.paidOut} icon={Landmark} tone="green" hint={connected ? 'in your bank' : 'by the Servios team'} />
+        <Stat label="Paid out" value={totals.paidOut} icon={Landmark} tone="green" hint={connected ? 'past its clearing date' : 'by the Servios team'} />
       </div>
 
       {totals.held > 0 && connected && (

@@ -2,6 +2,8 @@ import type Stripe from 'stripe'
 import { supabase } from '../db/client'
 import { stripe } from './stripe'
 import { DisputeError, addDisputeMessage } from './disputes'
+import { sendEmail } from './notifications'
+import { renderNotificationEmail, greetingFor, escapeHtml } from './email-templates'
 
 /**
  * Sending a bank chargeback's evidence to Stripe from the admin case page.
@@ -176,6 +178,39 @@ function stripeState(sd: Stripe.Dispute) {
   }
 }
 
+async function tellProviderEvidenceSent(dispute: Record<string, any>, fileCount: number) {
+  const providerUserId = dispute.filed_against as string | null
+  if (!providerUserId) return
+  const [{ data: pp }, { data: b }] = await Promise.all([
+    supabase.from('provider_profiles').select('first_name').eq('user_id', providerUserId).maybeSingle(),
+    supabase.from('bookings').select('booking_number, service:services(title)').eq('id', dispute.booking_id).maybeSingle(),
+  ])
+  const service = String((b?.service as any)?.title ?? 'your job')
+  const ref = b?.booking_number ? String(b.booking_number) : ''
+  const held = `£${(Number(dispute.held_amount ?? 0) / 100).toFixed(2)}`
+  await supabase.from('notifications').insert({
+    user_id: providerUserId, notification_type: 'dispute_message',
+    title: `Evidence sent to the bank — ${dispute.dispute_number}`,
+    body: `Servios has sent its response for ${service}${ref ? ` (${ref})` : ''}, including what you gave us. The bank decides, usually within a few weeks. ${held} stays on hold until then.`,
+    data: { booking_id: dispute.booking_id, dispute_id: dispute.id },
+  })
+  const { data: u } = await supabase.auth.admin.getUserById(providerUserId)
+  if (!u?.user?.email) return
+  await sendEmail(u.user.email, `Evidence sent to the bank — case ${dispute.dispute_number}${ref ? ` · ${ref}` : ''}`, renderNotificationEmail({
+    tone: 'info', badge: 'Evidence sent', greeting: greetingFor(pp?.first_name),
+    heading: 'We’ve sent the evidence to the bank',
+    body: `Servios has sent its response to the customer’s bank${fileCount ? `, with ${fileCount} file${fileCount === 1 ? '' : 's'}` : ''}, including what you gave us. The bank decides the outcome, not Servios, and that usually takes a few weeks. <strong>${held} of your payout stays on hold</strong> until it rules, and we’ll tell you as soon as we hear. There is nothing more you need to do.`,
+    details: [
+      { label: 'Case', value: escapeHtml(String(dispute.dispute_number)) },
+      { label: 'Job', value: escapeHtml(service) },
+      ...(ref ? [{ label: 'Booking', value: escapeHtml(ref) }] : []),
+      { label: 'On hold', value: held },
+    ],
+    ctaLabel: 'View the case', ctaPath: `/provider/bookings/${dispute.booking_id}#problem`,
+    preheader: `Our response for ${service} is with the bank. ${held} stays on hold until it rules.`,
+  }))
+}
+
 /** Everything the admin page needs to prepare the evidence. */
 export async function loadEvidenceDraft(disputeId: string) {
   const dispute = await loadCase(disputeId)
@@ -268,20 +303,26 @@ export async function sendEvidence(input: SendEvidenceInput) {
 
   const updated = await stripe.disputes.update(sd.id, { evidence, submit: input.submit })
 
-  const fileNote = downloaded.length ? ` with ${downloaded.length} file${downloaded.length === 1 ? '' : 's'} (${downloaded.map(d => EVIDENCE_SLOTS[d.slot].label.toLowerCase()).join(', ')})` : ' with no files'
+  // Everything Stripe now holds goes to the bank — files from an earlier
+  // draft as well as the ones chosen this time
+  const inStripe = (Object.keys(EVIDENCE_SLOTS) as EvidenceSlot[]).filter(slot => !!updated.evidence?.[slot])
+  const fileNote = inStripe.length ? ` with ${inStripe.length} file${inStripe.length === 1 ? '' : 's'} (${inStripe.map(slot => EVIDENCE_SLOTS[slot].label.toLowerCase()).join(', ')})` : ' with no files'
   if (input.submit) {
-    // The provider is waiting to hear their evidence went in
-    await addDisputeMessage({
-      disputeId: dispute.id, senderId: input.actorId, role: 'admin', visibleTo: 'provider',
-      body: `We’ve sent our response to the customer’s bank, including what you gave us. The bank now decides, which usually takes several weeks. Your payout for this job stays on hold until then, and we’ll tell you as soon as we hear.`,
-    })
+    // Status first, so the thread line below is a status note rather than a
+    // message that triggers the generic "Servios replied" email
     await supabase.from('disputes').update({ status: 'under_review' }).eq('id', dispute.id).in('status', ['open', 'awaiting_provider', 'awaiting_customer'])
+    await addDisputeMessage({
+      disputeId: dispute.id, senderId: null, role: 'system', visibleTo: 'provider',
+      body: 'Servios sent its response to the customer’s bank, including what the provider gave. The bank now decides.',
+    })
+    // The provider is waiting to hear their evidence went in: bell and email
+    try { await tellProviderEvidenceSent(dispute, inStripe.length) } catch (e) { console.error('evidence-sent notification failed:', e) }
   }
   await addDisputeMessage({
     disputeId: dispute.id, senderId: input.actorId, role: 'admin', visibleTo: 'admin',
     body: input.submit
       ? `Evidence submitted to the bank through Stripe${fileNote}. This is final; Stripe takes no second submission.`
-      : `Evidence saved in Stripe as a draft${fileNote}. Nothing has been sent to the bank yet.`,
+      : `Evidence saved in Stripe as a draft${fileNote}. Not sent yet, but Stripe sends a saved draft to the bank by itself at the deadline.`,
   })
 
   return { stripe: stripeState(updated), submitted: input.submit, files: downloaded.map(d => ({ slot: d.slot, name: d.file.name })), textLength: text.length }

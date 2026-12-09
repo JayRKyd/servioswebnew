@@ -62,7 +62,7 @@ export function ChargebackEvidence({ disputeId, caseOpen, onSent }: { disputeId:
       await load(true)
       await onSent('Evidence submitted to the bank through Stripe. The provider has been told. This case closes by itself when the bank rules.')
     } else {
-      setNote(`Draft saved in Stripe${json.files?.length ? ` with ${json.files.length} file${json.files.length === 1 ? '' : 's'}` : ''}. Nothing has gone to the bank yet.`)
+      setNote(`Draft saved in Stripe${json.files?.length ? ` with ${json.files.length} file${json.files.length === 1 ? '' : 's'}` : ''}. Nothing has gone to the bank yet. Stripe sends a saved draft by itself at the deadline, so only leave a draft you would be happy to send.`)
       setPicked({})
       await load(true)
     }
@@ -97,7 +97,9 @@ export function ChargebackEvidence({ disputeId, caseOpen, onSent }: { disputeId:
   const rehearsal = !st.livemode && ['winning_evidence', 'losing_evidence'].includes(text.trim())
   const tooShort = text.trim().length < 40 && !rehearsal
   const tooLong = text.length > draft.maxText
-  const daysLeft = st.dueBy ? Math.ceil((new Date(st.dueBy).getTime() - Date.now()) / 86_400_000) : null
+  // Calendar days: an 11 Dec deadline seen on 8 Dec is 3 days away, whatever the hour
+  const dayNumber = (d: Date) => Math.floor(Date.UTC(d.getFullYear(), d.getMonth(), d.getDate()) / 86_400_000)
+  const daysLeft = st.dueBy ? dayNumber(new Date(st.dueBy)) - dayNumber(new Date()) : null
 
   return (
     <div className="space-y-4 text-sm text-gray-700">
@@ -192,6 +194,11 @@ export function ChargebackEvidence({ disputeId, caseOpen, onSent }: { disputeId:
                 className="w-full rounded-xl border border-gray-200 px-4 py-2 text-xs font-semibold text-gray-700 hover:bg-gray-50 disabled:opacity-50">
                 {busy === 'draft' ? 'Saving in Stripe…' : 'Save as a draft in Stripe (not sent)'}
               </button>
+              {st.hasDraft && (
+                <p className="rounded-lg bg-amber-50 px-3 py-2 text-[11px] text-amber-800">
+                  A draft is saved in Stripe. If it is still a draft at the deadline{st.dueBy ? ` (${day(st.dueBy)})` : ''}, <strong>Stripe sends it to the bank automatically</strong>. Send it yourself once you’re happy with it, or keep editing the draft until then.
+                </p>
+              )}
               {tooShort && <p className="text-[11px] text-gray-400">Write a statement first.</p>}
             </div>
           ) : (

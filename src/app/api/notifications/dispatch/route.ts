@@ -805,7 +805,11 @@ async function handleDisputeInsert(record: Record<string, any>) {
         heading: 'A customer reported a problem',
         body: Number(record.held_amount) > 0
           ? `Please give your side as soon as you can — Servios support reads both before deciding anything. <strong>${poundsFromCents(Number(record.held_amount))} of your payout for this job is on hold</strong> until the case is resolved; the rest of your earnings aren’t affected.`
-          : 'Please give your side as soon as you can — Servios support reads both before deciding anything. No payment has been taken for this job yet, so nothing is held.',
+          : record.desired_outcome === 'redo'
+            ? 'The customer has asked you to put this right. They haven’t asked for money back, so <strong>none of your payout is on hold</strong>. Please reply on the case with what you’ll do and when — Servios support reads both sides.'
+            : ctx.payment
+              ? 'Please give your side as soon as you can — Servios support reads both before deciding anything. None of your payout is on hold at the moment.'
+              : 'Please give your side as soon as you can — Servios support reads both before deciding anything. No payment has been taken for this job yet, so nothing is held.',
         person: { name: escapeHtml(customer.name), avatarUrl: customer.avatarUrl, meta: 'Customer' },
         details: ctx.details,
         note: escapeHtml(String(record.dispute_reason ?? '')),
@@ -838,7 +842,7 @@ async function handleDisputeInsert(record: Record<string, any>) {
     tone: 'action', badge: isCb && cb.stripeBy ? `Evidence due ${cb.stripeBy}` : undefined, noteLabel: isCb ? 'From the bank' : `${escapeHtml(customer.name)} wrote`,
     heading: isCb ? 'New bank chargeback' : 'New dispute to review',
     body: isCb
-      ? `${escapeHtml(customer.name)}’s bank has disputed a payment to ${escapeHtml(provider.name)}. Respond in Stripe${cb.stripeBy ? ` by <strong>${escapeHtml(cb.stripeBy)}</strong>` : ''}; the provider has been asked for evidence${cb.providerBy ? ` by ${escapeHtml(cb.providerBy)}` : ''}. Refund and release are disabled on this case because the bank decides.`
+      ? `${escapeHtml(customer.name)}’s bank has disputed a payment to ${escapeHtml(provider.name)}. Prepare the response on the case page and send it to the bank from there${cb.stripeBy ? ` by <strong>${escapeHtml(cb.stripeBy)}</strong>` : ''}. The provider has been asked for evidence${cb.providerBy ? ` by ${escapeHtml(cb.providerBy)}` : ''}. Refund and release are disabled on this case because the bank decides.`
       : `${escapeHtml(customer.name)} vs ${escapeHtml(provider.name)}.`,
     details: [
       ...ctx.details,
@@ -905,10 +909,28 @@ async function handleDisputeResolved(record: Record<string, any>, oldRecord: Rec
   }
 
   const rt = String(record.resolution_type ?? '')
+  const paidForCase = Number(ctx.payment?.amount ?? 0)
   if (rt.startsWith('chargeback')) {
     await notifyAdmins('chargeback_closed', `Chargeback ${rt === 'chargeback_won' ? 'won' : 'lost'} — ${record.dispute_number}`,
       rt === 'chargeback_won' ? `The bank ruled for Servios. ${provider.name}’s payout has been released.` : `The bank returned ${pounds(refunded)} to the customer. ${provider.name}’s share has been reversed.`,
       `/admin/disputes/${record.id}`, { dispute_id: record.id })
+    const won = rt === 'chargeback_won'
+    const admins = await adminEmails()
+    await Promise.all(admins.map(email => sendEmail(email, `Chargeback ${won ? 'won' : 'lost'} — ${ctx.ref} · ${ctx.service}`, renderNotificationEmail({
+      tone: won ? 'success' : 'problem', badge: won ? 'Chargeback won' : 'Chargeback lost',
+      heading: won ? 'The bank ruled for Servios' : 'The bank ruled for the customer',
+      body: won
+        ? `The payment stands. The hold on ${escapeHtml(provider.name)}’s payout has been lifted and they are paid as normal. They have been told.`
+        : `The bank returned ${pounds(refunded)} to the customer. ${escapeHtml(provider.name)}’s share of that has been reversed and they have been told. Stripe’s dispute fee is charged to Servios and shows in the Stripe dashboard.`,
+      details: [
+        ...ctx.details,
+        ...(paidForCase > 0 ? [{ label: 'Payment', value: pounds(paidForCase) }] : []),
+        ...(won ? [] : [{ label: 'Returned to customer', value: pounds(refunded) }]),
+        { label: 'Provider keeps', value: pounds(providerGets) },
+      ],
+      ctaLabel: 'Open the case', ctaPath: `/admin/disputes/${record.id}`,
+      preheader: won ? `${ctx.ref}: payment stands, hold lifted` : `${ctx.ref}: ${pounds(refunded)} returned to the customer`,
+    }))))
   }
   const providerTone: EmailTone = ['release_to_provider', 'chargeback_won'].includes(rt) ? 'success' : ['full_refund', 'partial_refund', 'chargeback_lost'].includes(rt) ? 'problem' : 'info'
   const customerTone: EmailTone = ['full_refund', 'partial_refund'].includes(rt) ? 'success' : 'info'

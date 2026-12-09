@@ -692,9 +692,14 @@ export async function payoutTermsFor(providerProfileId: string): Promise<PayoutT
   // upheld dispute becomes the new starting point, so both counts restart.
   let upheld: PayoutTerms['upheld'] = null
   if (lastUpheld?.resolved_at) {
-    const { count: since } = await supabase.from('bookings').select('id', { count: 'exact', head: true })
-      .eq('provider_id', pp.id).gt('customer_confirmed_at', lastUpheld.resolved_at)
-    const jobsSince = since ?? 0
+    // A job only counts once nothing is hanging over it: one with an open
+    // problem report or bank chargeback waits until that closes
+    const [{ data: sinceRows }, { data: openCases }] = await Promise.all([
+      supabase.from('bookings').select('id').eq('provider_id', pp.id).gt('customer_confirmed_at', lastUpheld.resolved_at).limit(500),
+      supabase.from('disputes').select('booking_id').eq('filed_against', pp.user_id).in('status', ['open', 'under_review', 'awaiting_customer', 'awaiting_provider']),
+    ])
+    const contested = new Set((openCases ?? []).map(d => d.booking_id))
+    const jobsSince = (sinceRows ?? []).filter(b => !contested.has(b.id)).length
     const daysSince = Math.floor((Date.now() - new Date(lastUpheld.resolved_at).getTime()) / 86_400_000)
     upheld = {
       at: lastUpheld.resolved_at, jobsSince, jobsNeeded: settings.upheld_reset_jobs, daysSince, daysNeeded: settings.upheld_reset_days,

@@ -154,8 +154,8 @@ function ProviderPayoutsInner() {
               <div className="rounded-lg bg-amber-50 p-3 text-sm text-amber-800 ring-1 ring-amber-200">
                 <p className="font-medium mb-1">Information required:</p>
                 <ul className="list-disc list-inside space-y-0.5 text-amber-700">
-                  {status.requirements.currently_due.map((r) => (
-                    <li key={r} className="font-mono text-xs">{r.replace(/_/g, ' ')}</li>
+                  {plainRequirements(status.requirements.currently_due).map((r) => (
+                    <li key={r} className="text-xs">{r}</li>
                   ))}
                 </ul>
               </div>
@@ -223,6 +223,34 @@ function ProviderPayoutsInner() {
       </section>
     </div>
   )
+}
+
+/** Stripe names what it still needs in field paths ("representative.dob.day").
+ *  Group them into the handful of things a person actually has to provide. */
+function plainRequirements(fields: string[]): string[] {
+  const groups: [RegExp, string][] = [
+    [/dob/, 'Your date of birth'],
+    [/first_name|last_name|\.name$/, 'Your full legal name'],
+    [/address/, 'Your home or business address'],
+    [/phone/, 'A phone number'],
+    [/email/, 'An email address'],
+    [/verification\.(document|additional_document)|id_number|ssn/, 'A photo of your ID (passport or driving licence)'],
+    [/external_account|bank/, 'Your bank account details'],
+    [/tos_acceptance/, 'Agreeing to Stripe’s terms'],
+    [/business_profile\.(url|product_description)/, 'A website or a short description of your work'],
+    [/business_profile\.mcc|business_type/, 'What kind of business you are'],
+    [/company\.|tax_id|registration/, 'Your company details'],
+    [/owners|directors|executives|relationship/, 'Details of the business owners'],
+  ]
+  const out: string[] = []
+  let other = 0
+  for (const f of fields) {
+    const hit = groups.find(([re]) => re.test(f))
+    if (!hit) { other++; continue }
+    if (!out.includes(hit[1])) out.push(hit[1])
+  }
+  if (other > 0) out.push(out.length ? 'A few more details Stripe will ask for' : 'Some details Stripe will ask for')
+  return out
 }
 
 function StatusBadge({ status }: { status: string }) {
