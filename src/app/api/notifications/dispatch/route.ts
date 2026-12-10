@@ -398,6 +398,8 @@ async function handleBookingStatusChange(record: Record<string, any>, oldRecord:
     : record.cancelled_by && record.cancelled_by === pp?.user_id ? 'provider'
     : record.cancelled_by ? 'servios' : null
   const reason = record.cancellation_reason ? escapeHtml(String(record.cancellation_reason)) : undefined
+  // The provider accepted and then couldn't make it: the customer's next move is to rebook
+  const providerPulledOut = cancelledBy === 'provider'
   const cancelBody = (isCustomer: boolean) => {
     const who = cancelledBy === 'servios' ? 'Servios support cancelled this booking.'
       : cancelledBy === 'customer' ? (isCustomer ? 'You cancelled this booking.' : 'The customer cancelled this booking.')
@@ -450,9 +452,9 @@ async function handleBookingStatusChange(record: Record<string, any>, oldRecord:
         person: isCustomer ? providerPerson : undefined,
         details: bookingDetails,
         note: ['cancelled', 'rejected'].includes(record.status) ? reason : undefined,
-        ctaLabel: isCustomer ? ctaLabelFor : 'View booking',
-        ctaPath: isCustomer && record.status === 'rejected' ? '/search' : path,
-        secondaryCtas: isCustomer ? (record.status === 'rejected' ? [{ label: 'View booking', path }] : customerCtas) : undefined,
+        ctaLabel: isCustomer ? (providerPulledOut ? 'Find another provider' : ctaLabelFor) : 'View booking',
+        ctaPath: isCustomer && (record.status === 'rejected' || providerPulledOut) ? '/search' : path,
+        secondaryCtas: isCustomer ? (record.status === 'rejected' || providerPulledOut ? [{ label: 'View booking', path }] : customerCtas) : undefined,
         preheader: copy.pre,
       }))
     }

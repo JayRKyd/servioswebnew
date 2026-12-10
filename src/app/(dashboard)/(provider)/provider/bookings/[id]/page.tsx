@@ -10,6 +10,7 @@ import { JobOfferPanel } from '@/components/shared/JobOfferPanel'
 import { MilestoneTracker } from '@/components/shared/MilestoneTracker'
 import { DisputePanel } from '@/components/shared/DisputePanel'
 import { BookingStepper } from '@/components/shared/BookingStepper'
+import Link from 'next/link'
 import { MessageCircle, Lock, CheckCircle2 } from 'lucide-react'
 
 export default function ProviderBookingDetailPage() {
@@ -33,12 +34,16 @@ export default function ProviderBookingDetailPage() {
   const [payment, setPayment]           = useState<any>(null)
   const [rejecting, setRejecting]       = useState(false)
   const [rejectReason, setRejectReason] = useState('')
+  // "Can't make this job" — pulling out of an accepted booking
+  const [pullingOut, setPullingOut] = useState(false)
+  const [pullOutReason, setPullOutReason] = useState('')
+  const [pullOutError, setPullOutError] = useState<string | null>(null)
 
   useEffect(() => {
     async function load() {
       const { data: bk } = await supabase
         .from('bookings')
-        .select('*, service:services(title, duration_minutes), customer_profile:customer_profiles(id, user_id, first_name, last_name, profile_image_url), provider_profile:provider_profiles(id, user_id)')
+        .select('*, service:services(title, duration_minutes), customer_profile:customer_profiles(id, user_id, first_name, last_name, profile_image_url), provider_profile:provider_profiles(id, user_id, stripe_account_status)')
         .eq('id', id)
         .single()
 
@@ -109,6 +114,19 @@ export default function ProviderBookingDetailPage() {
   const paidUp = !(Number(booking?.total_amount) > 0)
     || ['authorized', 'paid', 'partially_refunded'].includes(booking?.payment_status ?? '')
 
+  async function cantMakeIt() {
+    if (pullOutReason.trim().length < 10) { setPullOutError('Tell the customer why in a sentence (10 characters or more).'); return }
+    setActing(true); setPullOutError(null)
+    const res = await fetch(`/api/bookings/${id}/provider-cancel`, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ reason: pullOutReason }) })
+    const json: any = await res.json().catch(() => ({}))
+    setActing(false)
+    if (!res.ok) { setPullOutError(json?.error ?? 'Could not cancel the booking — please try again.'); return }
+    setPullingOut(false)
+    setBooking((b: any) => ({ ...b, status: 'cancelled', cancellation_reason: pullOutReason.trim() }))
+    setConversation((c: any) => c ? { ...c, booking: { ...c.booking, status: 'cancelled' } } : c)
+    setActionNotice('Booking cancelled. The customer has been told and any hold on their card has been released.')
+  }
+
   async function askForPayment() {
     setNudge('sending')
     const res = await fetch(`/api/bookings/${id}/payment-nudge`, { method: 'POST' })
@@ -135,7 +153,9 @@ export default function ProviderBookingDetailPage() {
     const { error } = await supabase.from('bookings').update(updates).eq('id', id)
     if (error) {
       console.error('Status update failed:', error)
-      setActionNotice(error.message.includes('authorise')
+      setActionNotice(error.message.includes('Connect your bank')
+        ? 'Connect your bank account on the Payouts page before accepting paid jobs.'
+        : error.message.includes('authorise')
         ? 'The customer hasn’t authorised payment yet — work can start once their card is secured.'
         : 'Could not update the booking — please try again.')
       setActing(false)
@@ -200,6 +220,11 @@ export default function ProviderBookingDetailPage() {
   const payoutPence = captured
     ? Number(payment?.provider_payout_amount ?? 0)
     : Number(booking.base_amount ?? booking.total_amount) - Number(booking.platform_fee ?? 0)
+
+  // Paid jobs are paid out through Stripe, so accepting one needs a connected bank
+  const needsBank = booking.status === 'pending' && Number(booking.total_amount) > 0 && booking.provider_profile?.stripe_account_status !== 'active'
+  // Work can't start before the day it is booked for
+  const tooEarly = !!booking.scheduled_date && booking.scheduled_date > localISODate()
 
   const cp = booking.customer_profile
   const initials = cp ? (cp.first_name?.[0] ?? '?').toUpperCase() : '?'
@@ -487,6 +512,33 @@ export default function ProviderBookingDetailPage() {
           </div>
         )}
 
+        {needsBank && (
+          <div className="rounded-xl border border-amber-300 bg-amber-50 px-4 py-3">
+            <p className="text-sm font-semibold text-amber-900">Connect your bank account to accept this job</p>
+            <p className="mt-0.5 text-xs text-amber-800">
+              Servios pays you through Stripe the moment the customer confirms the work, so a connected bank account is needed before you can accept paid jobs. It takes about five minutes, and this request will still be here when you’re done.
+            </p>
+            <Link href="/provider/payouts" className="mt-2 inline-block rounded-lg bg-amber-600 px-3.5 py-1.5 text-xs font-semibold text-white hover:bg-amber-700">Connect bank account</Link>
+          </div>
+        )}
+
+        {pullingOut && booking.status === 'accepted' && (
+          <div className="rounded-xl border border-red-200 bg-red-50 px-4 py-3">
+            <p className="text-sm font-medium text-red-900">Can’t make this job?</p>
+            <p className="mt-0.5 text-xs text-red-700">
+              The booking is cancelled, the customer is told straight away with your reason, and any hold on their card is released so they can book someone else. This can’t be undone. If you only need a different time, message the customer instead.
+            </p>
+            <textarea rows={2} value={pullOutReason} onChange={e => { setPullOutReason(e.target.value); setPullOutError(null) }}
+              placeholder="Why you can’t make it — the customer will see this (e.g. van broke down, off sick)"
+              className="mt-2 w-full resize-none rounded-lg border border-red-200 bg-white px-3 py-2 text-sm focus:outline-none focus:ring-2 focus:ring-red-200" />
+            {pullOutError && <p className="mt-1 text-xs font-medium text-red-700">{pullOutError}</p>}
+            <div className="mt-2 flex gap-2">
+              <button onClick={cantMakeIt} disabled={acting} className="rounded-lg bg-red-600 px-3.5 py-1.5 text-xs font-semibold text-white hover:bg-red-700 disabled:opacity-50">{acting ? 'Cancelling…' : 'Yes — cancel this booking'}</button>
+              <button onClick={() => { setPullingOut(false); setPullOutError(null) }} disabled={acting} className="rounded-lg border border-red-300 px-3.5 py-1.5 text-xs font-medium text-red-800 hover:bg-red-100">Keep the job</button>
+            </div>
+          </div>
+        )}
+
         <div className="flex flex-wrap items-center gap-2.5">
           {booking.status === 'pending' && <>
             <button
@@ -499,8 +551,9 @@ export default function ProviderBookingDetailPage() {
                 }
                 updateStatus('accepted')
               }}
-              disabled={acting}
-              className="w-full rounded-xl bg-primary px-4 py-3 text-sm font-semibold text-white hover:bg-primary-dark disabled:opacity-50 sm:w-auto sm:flex-1">{acting ? 'Saving…' : 'Accept booking'}</button>
+              disabled={acting || needsBank}
+              title={needsBank ? 'Connect your bank account first' : undefined}
+              className="w-full rounded-xl bg-primary px-4 py-3 text-sm font-semibold text-white hover:bg-primary-dark disabled:cursor-not-allowed disabled:opacity-50 sm:w-auto sm:flex-1">{acting ? 'Saving…' : needsBank ? 'Accept booking (connect bank first)' : 'Accept booking'}</button>
             <button onClick={() => setRejecting(true)} disabled={acting || rejecting} className="rounded-xl px-4 py-2.5 text-sm font-medium text-gray-500 hover:bg-red-50 hover:text-red-600 disabled:opacity-50">Decline</button>
           </>}
           {booking.status === 'accepted' && (
@@ -515,9 +568,9 @@ export default function ProviderBookingDetailPage() {
                 }
                 updateStatus('in_progress')
               }}
-              disabled={acting || !paidUp}
-              title={!paidUp ? 'Available once the customer has authorised payment' : undefined}
-              className="w-full rounded-xl bg-primary px-5 py-3 text-sm font-semibold text-white hover:bg-primary-dark disabled:cursor-not-allowed disabled:opacity-50 sm:w-auto sm:flex-1">{acting ? 'Saving…' : paidUp ? 'Start job' : 'Start job (waiting for payment)'}</button>
+              disabled={acting || !paidUp || tooEarly}
+              title={!paidUp ? 'Available once the customer has authorised payment' : tooEarly ? 'Available on the day of the job' : undefined}
+              className="w-full rounded-xl bg-primary px-5 py-3 text-sm font-semibold text-white hover:bg-primary-dark disabled:cursor-not-allowed disabled:opacity-50 sm:w-auto sm:flex-1">{acting ? 'Saving…' : !paidUp ? 'Start job (waiting for payment)' : tooEarly ? `Start job (from ${new Date(booking.scheduled_date + 'T00:00:00').toLocaleDateString('en-GB', { day: 'numeric', month: 'short' })})` : 'Start job'}</button>
           )}
           {booking.status === 'in_progress' && !confirmingComplete && (
             <button
@@ -534,6 +587,12 @@ export default function ProviderBookingDetailPage() {
           {['pending', 'accepted', 'in_progress'].includes(booking.status) && (
             <button onClick={handleOpenMessage} className="inline-flex flex-1 items-center justify-center gap-2 rounded-xl border border-gray-200 bg-white px-4 py-2.5 text-sm font-medium text-gray-700 hover:bg-gray-50 sm:flex-none">
               <MessageCircle size={14} /> Message customer
+            </button>
+          )}
+          {booking.status === 'accepted' && !pullingOut && (
+            <button onClick={() => { setPullingOut(true); setActionNotice(null) }} disabled={acting}
+              className="rounded-xl px-4 py-2.5 text-sm font-medium text-gray-500 hover:bg-red-50 hover:text-red-600 disabled:opacity-50">
+              Can’t make this job
             </button>
           )}
         </div>

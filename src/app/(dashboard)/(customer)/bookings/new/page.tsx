@@ -252,13 +252,15 @@ function NewBookingForm() {
 
     // Notify provider about new booking
     if (resolvedProviderId) {
+      const { data: meProfile } = await supabase.from('customer_profiles').select('first_name, last_name').eq('user_id', user.id).maybeSingle()
+      const requesterName = [meProfile?.first_name, meProfile?.last_name ? `${String(meProfile.last_name).charAt(0)}.` : ''].filter(Boolean).join(' ')
       const { data: provUser } = await supabase.from('provider_profiles').select('user_id').eq('id', resolvedProviderId).single()
       if (provUser?.user_id) {
         await supabase.from('notifications').insert({
           user_id: provUser.user_id,
           notification_type: 'booking_new',
-          title: 'New booking request',
-          body: `You have a new ${form.is_emergency ? 'emergency ' : ''}booking request for ${selectedService?.title ?? 'a service'}.`,
+          title: `New ${form.is_emergency ? 'emergency ' : ''}booking request — ${selectedService?.title ?? 'a service'}`,
+          body: `${requesterName || 'A customer'} would like ${selectedService?.title ?? 'a service'} on ${new Date(form.scheduled_date + 'T00:00:00').toLocaleDateString('en-GB', { weekday: 'short', day: 'numeric', month: 'short' })}${form.scheduled_time_start ? ` at ${String(form.scheduled_time_start).slice(0, 5)}` : ''}. Accept or decline.`,
           data: { booking_id: data.id },
         })
       }

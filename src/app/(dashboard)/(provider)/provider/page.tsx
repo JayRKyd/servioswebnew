@@ -211,6 +211,22 @@ export default function ProviderDashboard() {
       </div>
 
       {/* established = verified, or has been paid / reviewed before */}
+      {profile && profile.stripe_account_status !== 'active' && (
+        <div className="flex flex-wrap items-center justify-between gap-3 rounded-2xl border border-amber-300 bg-amber-50 px-5 py-4">
+          <div>
+            <p className="text-sm font-semibold text-amber-900">Connect your bank account to accept paid jobs</p>
+            <p className="mt-0.5 text-xs text-amber-800">
+              {profile.stripe_account_status === 'pending' || profile.stripe_account_status === 'restricted'
+                ? 'Your Stripe setup isn’t finished. Complete it so you can accept requests and be paid the moment a customer confirms.'
+                : 'You’re paid through Stripe the moment a customer confirms the work. Setup takes about five minutes.'}
+            </p>
+          </div>
+          <Link href="/provider/payouts" className="shrink-0 rounded-xl bg-amber-600 px-4 py-2 text-xs font-semibold text-white hover:bg-amber-700">
+            {profile.stripe_account_status === 'pending' || profile.stripe_account_status === 'restricted' ? 'Finish bank setup' : 'Connect bank account'}
+          </Link>
+        </div>
+      )}
+
       {/* ── Requests waiting on the provider: the first thing on the page ── */}
     {/* Pending Requests */}
     {pending.length > 0 && (

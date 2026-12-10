@@ -370,5 +370,13 @@ export async function handleChargebackEvent(type: string, sd: Stripe.Dispute): P
     await syncProviderShare(payment.id)
     return won ? 'chargeback won' : 'chargeback lost'
   }
+  // Any other event on a case that is still open (funds withdrawn, evidence
+  // updated): make sure the hold is actually in place. A dispute raised
+  // seconds after the payment can be recorded before the provider's transfer
+  // exists, leaving the money "held" on paper and paid in Stripe.
+  if (existing && isOpen(existing.status)) {
+    try { await syncProviderShare(payment.id) } catch (e) { console.error('hold re-check failed:', e) }
+    return 'hold re-checked'
+  }
   return 'recorded'
 }

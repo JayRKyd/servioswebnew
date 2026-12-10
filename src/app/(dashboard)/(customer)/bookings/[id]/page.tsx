@@ -172,7 +172,7 @@ export default function CustomerBookingDetailPage() {
   useEffect(() => {
     Promise.all([
       supabase.from('bookings')
-        .select('*, service:services(title), provider_profile:provider_profiles(id, user_id, first_name, last_name, business_name, profile_image_url), customer_profile:customer_profiles(id, user_id)')
+        .select('*, service:services(title), provider_profile:provider_profiles(id, user_id, first_name, last_name, business_name, profile_image_url), customer_profile:customer_profiles(id, user_id, first_name, last_name)')
         .eq('id', id).single(),
       supabase.from('payments')
         .select('id, payment_status, amount, captured_at, paid_at, payment_method, refund_amount')
@@ -262,8 +262,8 @@ export default function CustomerBookingDetailPage() {
       await supabase.from('notifications').insert({
         user_id: booking.provider_profile.user_id,
         notification_type: 'booking_completed',
-        title: 'Job confirmed complete',
-        body: `Customer confirmed booking #${booking.booking_number} is complete. Payment will be released.`,
+        title: `Job confirmed — ${booking.service?.title ?? 'your job'}${booking.scheduled_date ? `, ${formatDate(booking.scheduled_date)}` : ''}`,
+        body: `${[booking.customer_profile?.first_name, booking.customer_profile?.last_name ? `${String(booking.customer_profile.last_name).charAt(0)}.` : ''].filter(Boolean).join(' ') || 'The customer'} confirmed the work is complete${booking.booking_number ? ` (${booking.booking_number})` : ''}. Your payment is being released.`,
         data: { booking_id: id },
       })
     }
@@ -529,9 +529,9 @@ export default function CustomerBookingDetailPage() {
                   <div className="rounded-lg bg-primary/[0.06] border border-primary/20 px-4 py-3 flex items-start gap-3">
                     <Lock size={16} className="mt-0.5 shrink-0 text-primary" />
                     <div>
-                      <p className="text-[13px] font-semibold text-primary">Payment held in escrow</p>
+                      <p className="text-[13px] font-semibold text-primary">Card hold in place — nothing charged yet</p>
                       <p className="text-[12px] text-primary/70 mt-0.5">
-                        {formatCurrency(booking.total_amount / 100)} is secured. Confirm the job is complete to release it to your provider.
+                        {formatCurrency(booking.total_amount / 100)} is reserved on your card. You’re only charged when you confirm the job is complete; if the booking is cancelled, the hold is released.
                       </p>
                     </div>
                   </div>
