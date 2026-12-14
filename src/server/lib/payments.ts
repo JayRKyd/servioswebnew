@@ -540,6 +540,14 @@ export async function syncProviderShare(paymentId: string): Promise<ShareSync> {
       transfer_id: payment.transfer_id ?? transfer.id,
       released_at: payment.released_at ?? new Date().toISOString(),
     })
+    // The day this payment may go on to the provider's bank. Stamped once,
+    // from their clearing period today, so a later change doesn't move it.
+    try {
+      const { payoutDueOn } = await import('./bank-payouts')
+      const { data: prof } = await supabase.from('provider_profiles').select('payout_delay_days').eq('id', connect.profileId).maybeSingle()
+      const dueOn = payoutDueOn(payment.captured_at ?? new Date().toISOString(), Number(prof?.payout_delay_days ?? 7))
+      if (dueOn) await supabase.from('payments').update({ payout_due_on: dueOn }).eq('id', payment.id).is('payout_due_on', null)
+    } catch (e) { console.error('stamping payout date failed:', e) }
     return { mode: 'stripe', target, net: net + delta, moved: delta }
   }
 
@@ -732,10 +740,10 @@ export async function refreshProviderPayoutDelay(providerProfileId: string): Pro
   if (!pp) return null
   const delay = terms.days
 
+  // The delay is applied by Servios's own daily bank-payout check
+  // (bank-payouts.ts), not by Stripe's schedule: Stripe's delay_days does not
+  // hold money that is transferred into a provider's account.
   if (pp.payout_delay_days !== delay) {
-    if (pp.stripe_account_id && stripeConfigured()) {
-      await stripe.accounts.update(pp.stripe_account_id, { settings: { payouts: { schedule: { interval: 'daily', delay_days: delay } } } })
-    }
     await supabase.from('provider_profiles').update({ payout_delay_days: delay }).eq('id', pp.id)
   }
   return delay
@@ -844,6 +852,12 @@ export async function applyStripeEvent(event: Stripe.Event): Promise<string> {
         .maybeSingle()
       if (pp?.id && status === 'active') await refreshProviderPayoutDelay(pp.id)
       return `account ${status}`
+    }
+    case 'payout.paid':
+    case 'payout.failed':
+    case 'payout.canceled': {
+      const { handlePayoutEvent } = await import('./bank-payouts')
+      return handlePayoutEvent(event.type, event.data.object as Stripe.Payout)
     }
     case 'account.application.deauthorized': {
       const appAccount = (event as any).account as string | undefined

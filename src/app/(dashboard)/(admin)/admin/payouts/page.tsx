@@ -4,12 +4,17 @@ import Link from 'next/link'
 import { upheldProgress } from '@/lib/payout-terms'
 import { AlertTriangle, Banknote, CheckCircle2, ChevronDown, ChevronUp, Clock, Landmark, Lock, RefreshCw, Search, Wallet } from 'lucide-react'
 
-type PayoutState = 'held' | 'owed' | 'clearing' | 'paid_out' | 'refunded' | 'charged_back'
+type PayoutState = 'held' | 'owed' | 'clearing' | 'paid_out' | 'refunded' | 'charged_back' | 'payout_failed'
+interface Health {
+  ready: boolean; stale: boolean; lastGoodRunAt: string | null; failedPayments: number; overduePayments: number
+  lastRun: { startedAt: string; finishedAt: string | null; ok: boolean | null; trigger: string; sentCount: number; sentAmount: number; waitingCount: number; failedCount: number; error: string | null } | null
+}
 interface Row {
   paymentId: string; bookingId: string; bookingNumber: string | null; service: string | null; customerName: string
   scheduledDate: string | null; capturedAt: string | null; gross: number; refunded: number; commission: number; net: number
   held: number; transferred: number; releasedAt: string | null; payoutMethod: string | null; payoutReference: string | null
   clearsOn: string | null; state: PayoutState; disputeNumber: string | null; chargeback: boolean
+  bankPaidAt: string | null; bankStatus: string | null; bankError: string | null
 }
 interface Provider {
   profileId: string; userId: string; name: string; email: string | null; avatarUrl: string | null
@@ -19,7 +24,7 @@ interface Provider {
   upheld: { at: string; jobsSince: number; jobsNeeded: number; daysSince: number; daysNeeded: number; cleared: boolean } | null
   owed: number; held: number; clearing: number; paidOut: number; payments: Row[]
 }
-interface Data { providers: Provider[]; totals: { owed: number; held: number; clearing: number; paidOut: number; commission: number; commissionAtRisk: number; owedConnected: number }; balance: { available: number; pending: number } | null }
+interface Data { providers: Provider[]; totals: { owed: number; held: number; clearing: number; paidOut: number; commission: number; commissionAtRisk: number; owedConnected: number }; balance: { available: number; pending: number } | null; health?: Health }
 
 const pounds = (p: number) => `£${(p / 100).toFixed(2)}`
 const day = (iso: string | null) => iso ? new Date(iso).toLocaleDateString('en-GB', { day: 'numeric', month: 'short', year: 'numeric' }) : '—'
@@ -30,6 +35,7 @@ const STATE: Record<PayoutState, { label: string; cls: string; icon: React.Eleme
   paid_out: { label: 'Paid out', cls: 'bg-green-50 text-green-700', icon: Landmark },
   refunded: { label: 'Refunded', cls: 'bg-gray-100 text-gray-600', icon: Banknote },
   charged_back: { label: 'Charged back', cls: 'bg-red-50 text-red-700', icon: Lock },
+  payout_failed: { label: 'Bank payout failed', cls: 'bg-red-50 text-red-700', icon: AlertTriangle },
 }
 const CONNECT: Record<Provider['connect'], { label: string; cls: string }> = {
   active: { label: 'Bank connected', cls: 'bg-green-50 text-green-700 ring-green-200' },
@@ -51,6 +57,20 @@ export default function AdminPayoutsPage() {
   const [busy, setBusy] = useState(false)
   // Moving money through Stripe always goes through a confirm step
   const [confirmTransfer, setConfirmTransfer] = useState<{ profileId: string; ids: string[]; total: number } | null>(null)
+  const [checking, setChecking] = useState(false)
+
+  async function runCheck() {
+    setChecking(true); setError(null); setToast(null)
+    const res = await fetch('/api/admin/payouts/run', { method: 'POST' })
+    const json: any = await res.json().catch(() => ({}))
+    setChecking(false)
+    if (!res.ok) { setError(json?.error ?? 'The bank payout check could not run.'); return }
+    const s = json.summary
+    const failed: string[] = (s.providers ?? []).filter((p: any) => p.failed).map((p: any) => `${p.name}: ${p.failed}`)
+    setToast(`Check finished: ${s.sentCount} payment${s.sentCount === 1 ? '' : 's'} (${pounds(s.sentAmount)}) sent to providers’ banks${s.waitingCount ? `, ${s.waitingCount} waiting for Stripe to release the money` : ''}.`)
+    if (failed.length || s.error) setError(`${s.error ? s.error + ' ' : ''}${failed.length ? 'Could not send: ' + failed.join('; ') : ''}`)
+    await load()
+  }
 
   const load = useCallback(async () => {
     setLoading(true); setError(null)
@@ -109,11 +129,13 @@ export default function AdminPayoutsPage() {
         <div className="grid grid-cols-2 gap-3 lg:grid-cols-5">
           <Stat label="Owed to providers" value={data.totals.owed} icon={Banknote} tone="blue" hint="captured, not yet paid" />
           <Stat label="On hold" value={data.totals.held} icon={Lock} tone="red" hint="open disputes and chargebacks" />
-          <Stat label="Clearing" value={data.totals.clearing} icon={Clock} tone="amber" hint="in Stripe, bank date ahead" />
-          <Stat label="Paid out" value={data.totals.paidOut} icon={Landmark} tone="green" hint="reached providers" />
+          <Stat label="Clearing" value={data.totals.clearing} icon={Clock} tone="amber" hint="in providers’ Stripe balances, not yet sent to bank" />
+          <Stat label="Paid out" value={data.totals.paidOut} icon={Landmark} tone="green" hint="sent to providers’ banks" />
           <Stat label="Servios commission" value={data.totals.commission} icon={Wallet} tone="gray" hint={data.totals.commissionAtRisk > 0 ? `excludes ${pounds(data.totals.commissionAtRisk)} on open chargebacks` : 'on all captured payments'} />
         </div>
       )}
+
+      {data?.health && <BankCheck health={data.health} checking={checking} onRun={runCheck} />}
 
       {data?.balance && (
         <div className={`flex flex-wrap items-center gap-x-4 gap-y-1 rounded-xl border px-4 py-2.5 text-xs ${data.totals.owedConnected > data.balance.available ? 'border-amber-300 bg-amber-50 text-amber-900' : 'border-gray-200 bg-white text-gray-600'}`}>
@@ -247,8 +269,14 @@ export default function AdminPayoutsPage() {
                                 <p className="mt-0.5 text-[11px] text-gray-400">
                                   {r.state === 'held' && r.disputeNumber ? <Link href="/admin/disputes" className="hover:underline">{pounds(r.held)} · {r.chargeback ? 'chargeback ' : ''}{r.disputeNumber}</Link>
                                     : r.state === 'charged_back' ? <Link href="/admin/disputes" className="hover:underline">bank took it back{r.disputeNumber ? ` · ${r.disputeNumber}` : ''}</Link>
-                                    : r.state === 'clearing' ? `bank ${day(r.clearsOn)}`
-                                    : r.state === 'paid_out' ? (r.payoutMethod === 'manual' ? `ref ${r.payoutReference ?? '—'} · ${day(r.releasedAt)}` : `Stripe · ${day(r.releasedAt)}`)
+                                    : r.state === 'payout_failed' ? <span className="text-red-600">{r.bankError ?? 'Stripe could not send it'} · retried at the next check</span>
+                                    : r.state === 'clearing' ? (
+                                      r.bankStatus === 'waiting_funds' ? <span className="text-amber-700">due {day(r.clearsOn)} · waiting for Stripe to release it</span>
+                                      : r.clearsOn && new Date(r.clearsOn).getTime() < Date.now() - 86_400_000 ? <span className="text-amber-700">due {day(r.clearsOn)} · goes at the next check</span>
+                                      : `sent to bank ${day(r.clearsOn)}`)
+                                    : r.state === 'paid_out' ? (r.payoutMethod === 'manual' ? `ref ${r.payoutReference ?? '—'} · ${day(r.releasedAt)}`
+                                      : r.bankStatus === 'paid_before_switch' ? 'paid out by Stripe automatically'
+                                      : `sent to bank ${day(r.bankPaidAt)}${r.bankStatus === 'paid' ? ' · arrived' : ''}`)
                                     : ''}
                                 </p>
                               </td>
@@ -354,6 +382,46 @@ function DelayControl({ provider: p, onSaved, onError }: { provider: Provider; o
           <span className="w-full text-[11px] text-gray-400">7 to 31 days. Stripe’s UK minimum is 7. Applies to payments from now on. “Reset to automatic” removes the manual value and goes back to the rule in Settings.</span>
         </span>
       )}
+    </div>
+  )
+}
+
+/** The daily bank-payout check: providers are only paid when it runs, so its
+ *  state is the first thing on the page. */
+function BankCheck({ health, checking, onRun }: { health: Health; checking: boolean; onRun: () => void }) {
+  const at = (iso: string | null) => iso ? new Date(iso).toLocaleString('en-GB', { weekday: 'short', day: 'numeric', month: 'short', hour: '2-digit', minute: '2-digit' }) : null
+  if (!health.ready) {
+    return (
+      <div className="rounded-xl border border-red-300 bg-red-50 px-4 py-3 text-sm text-red-800">
+        <p className="font-semibold">Bank payouts are not set up yet</p>
+        <p className="mt-0.5 text-xs">The database change for Servios-sent payouts has not been applied, so providers are still on Stripe’s automatic schedule.</p>
+      </div>
+    )
+  }
+  const r = health.lastRun
+  const problem = health.stale || health.failedPayments > 0 || health.overduePayments > 0 || (r && r.ok === false)
+  return (
+    <div className={`rounded-xl border px-4 py-3 ${problem ? 'border-red-300 bg-red-50' : 'border-green-200 bg-green-50/60'}`}>
+      <div className="flex flex-wrap items-center justify-between gap-3">
+        <div className="min-w-0">
+          <p className={`flex items-center gap-1.5 text-sm font-semibold ${problem ? 'text-red-900' : 'text-green-900'}`}>
+            {problem ? <AlertTriangle size={15} /> : <CheckCircle2 size={15} />}
+            {health.stale
+              ? (health.lastGoodRunAt ? `The daily bank payout check has not run since ${at(health.lastGoodRunAt)}` : 'The daily bank payout check has not run yet')
+              : problem ? 'Bank payouts need attention' : 'Daily bank payout check is running'}
+          </p>
+          <p className={`mt-0.5 text-xs ${problem ? 'text-red-800' : 'text-green-800'}`}>
+            {r ? <>Last check {at(r.finishedAt ?? r.startedAt)} ({r.trigger === 'cron' ? 'automatic' : 'run by an admin'}): {r.sentCount} payment{r.sentCount === 1 ? '' : 's'} sent ({pounds(r.sentAmount)}){r.waitingCount ? `, ${r.waitingCount} waiting for Stripe` : ''}{r.failedCount ? `, ${r.failedCount} failed` : ''}.{r.error ? ` Error: ${r.error}` : ''} </> : 'No check has been recorded. '}
+            {health.failedPayments > 0 && <strong>{health.failedPayments} payment{health.failedPayments === 1 ? '' : 's'} could not be sent to the bank. </strong>}
+            {health.overduePayments > 0 && <strong>{health.overduePayments} payment{health.overduePayments === 1 ? ' is' : 's are'} more than 3 days past the clearing date. </strong>}
+            {health.stale && 'Providers are not paid until it runs. Run it now, and tell your developer the schedule has stopped.'}
+          </p>
+          <p className="mt-1 text-[11px] text-gray-500">Servios sends each payment to the provider’s bank once its clearing date has passed. The check runs automatically every morning at about 6am.</p>
+        </div>
+        <button onClick={onRun} disabled={checking} className={`shrink-0 rounded-lg px-3.5 py-2 text-xs font-semibold text-white disabled:opacity-50 ${problem ? 'bg-red-600 hover:bg-red-700' : 'bg-primary hover:bg-primary-dark'}`}>
+          {checking ? 'Running…' : 'Run the check now'}
+        </button>
+      </div>
     </div>
   )
 }

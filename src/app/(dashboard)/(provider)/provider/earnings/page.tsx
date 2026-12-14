@@ -42,6 +42,8 @@ interface Row {
   paidOutManually: boolean
   state: PayoutState
   clearsOn: Date | null
+  /** When Servios sent it to the provider's bank */
+  bankPaidAt: string | null
   isEmergency: boolean
 }
 
@@ -86,6 +88,14 @@ export default function ProviderEarningsPage() {
         supabase.auth.getUser(),
       ])
       setProfile(pp ?? null)
+      // When Servios sends each payment to the bank. Read on its own so the
+      // page still loads on a database without these columns.
+      const bank: Record<string, { payout_due_on: string | null; bank_paid_at: string | null; bank_payout_status: string | null }> = {}
+      {
+        const ids = (payments ?? []).map((p: any) => p.id)
+        const { data: extra } = ids.length ? await supabase.from('payments').select('id, payout_due_on, bank_paid_at, bank_payout_status').in('id', ids) : { data: [] as any[] }
+        for (const e of (extra ?? []) as any[]) bank[e.id] = e
+      }
       fetch('/api/provider/payout-terms', { cache: 'no-store' }).then(r => r.ok ? r.json() : null).then(t => { if (t?.days) setTerms(t) }).catch(() => {})
 
       // Open-dispute holds are against this provider's user id
@@ -114,13 +124,17 @@ export default function ProviderEarningsPage() {
         const paidOutManually = !!p.payout_method && p.payout_method !== 'stripe'
         // Clearing runs from when the money reached the Stripe balance: for
         // jobs done before the bank was connected that is the transfer date
-        const from = [p.captured_at, p.released_at].filter(Boolean).map((x: string) => new Date(x).getTime())
-        const clearsOn = from.length ? new Date(Math.max(...from) + delayDays * 86_400_000) : null
+        // Servios sends it to the bank on the stamped date; before the first
+        // daily check has stamped it, show the date it will get
+        const bk = bank[p.id]
+        const capturedDay = p.captured_at ? new Date(p.captured_at).toLocaleDateString('en-CA', { timeZone: 'Europe/London' }) : null
+        const dueOn = bk?.payout_due_on ?? (capturedDay ? new Date(new Date(`${capturedDay}T12:00:00Z`).getTime() + delayDays * 86_400_000).toISOString().slice(0, 10) : null)
+        const clearsOn = dueOn ? new Date(`${dueOn}T12:00:00Z`) : null
         let state: PayoutState
         if (net <= 0 && refunded >= gross) state = 'refunded'
         else if (held > 0) state = 'held'
         else if (paidOutManually) state = 'paid_out'
-        else if (connected && transferred > 0) state = clearsOn && clearsOn.getTime() > Date.now() ? 'clearing' : 'paid_out'
+        else if (connected && transferred > 0) state = bk?.bank_paid_at ? 'paid_out' : 'clearing'
         else state = 'owed'
         return {
           id: p.id, bookingId: p.booking_id,
@@ -129,6 +143,7 @@ export default function ProviderEarningsPage() {
           customerAvatar: cp?.profile_image_url ?? null,
           date: b?.scheduled_date ?? null, capturedAt: p.captured_at ?? null,
           gross, refunded, commission, net, held, holdKind: held > 0 ? kindByBooking[p.booking_id] ?? 'report' : null, transferred, paidOutManually, state, clearsOn,
+          bankPaidAt: bk?.bank_paid_at ?? null,
           isEmergency: !!b?.is_emergency,
         }
       }))
@@ -214,9 +229,9 @@ export default function ProviderEarningsPage() {
         </div>
         <Stat label={connected ? 'Owed to you' : 'Owed to you'} value={totals.owed} icon={Banknote} tone="blue"
           hint={connected ? 'captured, not yet transferred' : 'paid out by the Servios team'} />
-        <Stat label={connected ? 'Clearing to bank' : 'On hold'} value={connected ? totals.clearing : totals.held} icon={connected ? Clock : Lock} tone={connected ? 'amber' : 'red'}
+        <Stat label={connected ? 'Clearing' : 'On hold'} value={connected ? totals.clearing : totals.held} icon={connected ? Clock : Lock} tone={connected ? 'amber' : 'red'}
           hint={connected ? `${delayDays}-day clearing period` : heldWhy} />
-        <Stat label="Paid out" value={totals.paidOut} icon={Landmark} tone="green" hint={connected ? 'past its clearing date' : 'by the Servios team'} />
+        <Stat label="Paid out" value={totals.paidOut} icon={Landmark} tone="green" hint={connected ? 'sent to your bank' : 'by the Servios team'} />
       </div>
 
       {totals.held > 0 && connected && (
@@ -324,7 +339,8 @@ export default function ProviderEarningsPage() {
                         <span className={`inline-flex items-center gap-1 rounded-full px-2 py-0.5 text-[11px] font-semibold ${meta.cls}`}><Icon size={11} /> {meta.label}</span>
                         <p className="mt-0.5 text-[11px] text-gray-400">
                           {r.state === 'held' ? `${formatCurrency(r.held / 100)} held · ${r.holdKind === 'chargeback' ? 'bank chargeback' : 'problem report'}`
-                            : r.state === 'clearing' && r.clearsOn ? `bank ${r.clearsOn.toLocaleDateString('en-GB', { day: 'numeric', month: 'short' })}`
+                            : r.state === 'clearing' && r.clearsOn ? (r.clearsOn.getTime() < Date.now() - 86_400_000 ? 'being sent to your bank' : `sent to bank ${r.clearsOn.toLocaleDateString('en-GB', { day: 'numeric', month: 'short' })}`)
+                            : r.state === 'paid_out' && r.bankPaidAt ? `sent ${new Date(r.bankPaidAt).toLocaleDateString('en-GB', { day: 'numeric', month: 'short' })}`
                             : r.state === 'owed' && !connected ? 'via Servios team'
                             : r.state === 'paid_out' && r.paidOutManually ? 'by Servios team' : ''}
                         </p>

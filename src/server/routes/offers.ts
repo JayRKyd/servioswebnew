@@ -117,6 +117,14 @@ offers.post(
     await assertParticipant(conversationId, userId)
 
     const totalCents = body.milestones.reduce((sum, m) => sum + m.amount_cents, 0)
+    // A provider needs a connected bank before pricing a paid job
+    if (totalCents > 0) {
+      const { data: me } = await supabase.from('provider_profiles').select('stripe_account_status').eq('user_id', userId).maybeSingle()
+      const { data: convo } = await supabase.from('conversations').select('provider_id').eq('id', conversationId).maybeSingle()
+      if (convo?.provider_id === userId && me && me.stripe_account_status !== 'active') {
+        throw new HTTPException(409, { message: 'Connect your bank account on the Payouts page before sending an offer.' })
+      }
+    }
 
     const { data: offer, error } = await supabase
       .from('job_offers')
@@ -235,6 +243,16 @@ offers.post('/:conversationId/offers/:offerId/accept', async (c) => {
 
   const totalCents  = offer.total_cents ?? 0
   const platformFee = Math.round(totalCents * COMMISSION_RATE)
+
+  // Paid work needs the provider's bank connected before it becomes a booking
+  if (totalCents > 0) {
+    const { data: prov } = await supabase.from('provider_profiles').select('stripe_account_status').eq('user_id', conv.provider_id).maybeSingle()
+    if (prov && prov.stripe_account_status !== 'active') {
+      throw new HTTPException(409, { message: userId === conv.provider_id
+        ? 'Connect your bank account on the Payouts page before accepting this offer.'
+        : 'This provider hasn’t finished setting up payments yet, so the offer can’t be accepted. They have been asked to connect their bank.' })
+    }
+  }
 
   // ── Resolve or create the booking ──
   let bookingId: string | null = conv.booking_id

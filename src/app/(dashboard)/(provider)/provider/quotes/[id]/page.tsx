@@ -4,6 +4,7 @@ import { useParams, useRouter } from 'next/navigation'
 import { supabase } from '@/lib/auth'
 import { useAuth } from '@/hooks/useAuth'
 import { formatDate } from '@/lib/utils'
+import Link from 'next/link'
 import { Pencil } from 'lucide-react'
 
 type QuoteRequest = {
@@ -41,6 +42,8 @@ export default function ProviderQuoteDetailPage() {
   const [myResponse, setMyResponse] = useState<MyResponse | null>(null)
   const [loading, setLoading] = useState(true)
   const [editing, setEditing] = useState(false)
+  // Quotes are for paid work, which is paid out through Stripe: bank first
+  const [bankStatus, setBankStatus] = useState<string | null>(null)
 
   // Form state
   const [amount, setAmount] = useState('')
@@ -68,6 +71,8 @@ export default function ProviderQuoteDetailPage() {
       ])
       setRequest(qr ?? null)
       setMyResponse(resp ?? null)
+      const { data: prof } = await supabase.from('provider_profiles').select('stripe_account_status').eq('user_id', user.id).maybeSingle()
+      setBankStatus(prof?.stripe_account_status ?? 'not_connected')
       if (resp) {
         setAmount(resp.amount.toString())
         setEstimatedHours(resp.estimated_hours?.toString() ?? '')
@@ -103,7 +108,7 @@ export default function ProviderQuoteDetailPage() {
       : await supabase.from('quote_responses').insert(payload)
 
     if (err) {
-      setError(err.message)
+      setError(err.message.includes('Connect your bank') ? 'Connect your bank account on the Payouts page before sending quotes.' : err.message)
       setSubmitting(false)
       return
     }
@@ -117,6 +122,7 @@ export default function ProviderQuoteDetailPage() {
   if (!request) return <div className="p-8 text-center text-gray-500">Quote request not found.</div>
 
   const canRespond = request.status === 'open'
+  const needsBank = bankStatus !== null && bankStatus !== 'active'
 
   return (
     <div className="mx-auto max-w-2xl space-y-8">
@@ -196,6 +202,15 @@ export default function ProviderQuoteDetailPage() {
           )}
 
           {/* Edit / submit form */}
+          {needsBank && (
+            <div className="rounded-xl border border-amber-300 bg-amber-50 px-4 py-3">
+              <p className="text-sm font-semibold text-amber-900">Connect your bank account to send a quote</p>
+              <p className="mt-0.5 text-xs text-amber-800">
+                Servios pays you through Stripe the moment the customer confirms the work, so a connected bank account is needed before you can quote for paid jobs. It takes about five minutes, and this request will still be here when you’re done.
+              </p>
+              <Link href="/provider/payouts" className="mt-2 inline-block rounded-lg bg-amber-600 px-3.5 py-1.5 text-xs font-semibold text-white hover:bg-amber-700">Connect bank account</Link>
+            </div>
+          )}
           {editing && (
             <form onSubmit={handleSubmit} className="space-y-4">
               <div className="space-y-1">
@@ -239,9 +254,10 @@ export default function ProviderQuoteDetailPage() {
                     Cancel
                   </button>
                 )}
-                <button type="submit" disabled={submitting}
-                  className="rounded-lg bg-primary px-6 py-2.5 text-sm font-medium text-white hover:bg-primary-dark disabled:opacity-50">
-                  {submitting ? 'Submitting…' : myResponse ? 'Update Quote' : 'Submit Quote'}
+                <button type="submit" disabled={submitting || needsBank}
+                  title={needsBank ? 'Connect your bank account first' : undefined}
+                  className="rounded-lg bg-primary px-6 py-2.5 text-sm font-medium text-white hover:bg-primary-dark disabled:cursor-not-allowed disabled:opacity-50">
+                  {submitting ? 'Submitting…' : needsBank ? 'Submit Quote (connect bank first)' : myResponse ? 'Update Quote' : 'Submit Quote'}
                 </button>
               </div>
             </form>

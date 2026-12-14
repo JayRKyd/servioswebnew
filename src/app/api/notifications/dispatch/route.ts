@@ -3,6 +3,7 @@ import { createClient } from '@supabase/supabase-js'
 import { sendEmail } from '@/server/lib/notifications'
 import { renderNotificationEmail, greetingFor, escapeHtml, ukDate, ukTime, poundsFromCents, type EmailTone } from '@/server/lib/email-templates'
 import { getVatNumber } from '@/server/lib/settings'
+import { payoutDueOn } from '@/server/lib/bank-payouts'
 import { cancelHeldPayment } from '@/server/lib/payments'
 
 /** Called by Postgres triggers (pg_net http_post) on bookings insert,
@@ -155,9 +156,10 @@ async function handlePaymentCaptured(record: Record<string, any>, oldRecord: Rec
     if (email) {
       const connected = pp.stripe_account_status === 'active'
       const delay = Number(pp.payout_delay_days ?? 7)
-      const clears = new Date(new Date(record.captured_at ?? Date.now()).getTime() + delay * 86_400_000)
+      const clearsOn = payoutDueOn(record.captured_at ?? new Date().toISOString(), delay) ?? new Date().toISOString().slice(0, 10)
+      const clears = new Date(`${clearsOn}T12:00:00Z`)
       const bankLine = connected
-        ? `It's in your Stripe balance now and clears to your bank on ${escapeHtml(ukDate(clears.toISOString().slice(0, 10)))} — the ${delay}-day clearing period that lets us put any customer problem right fairly.`
+        ? `It's in your Stripe balance now and Servios sends it to your bank on ${escapeHtml(ukDate(clearsOn))} — the ${delay}-day clearing period that lets us put any customer problem right fairly. It then takes 1 to 2 working days to arrive.`
         : `Your bank isn't connected yet, so the Servios team will pay this out to you. Connect your bank on the Payouts page to receive future payments automatically.`
       await sendEmail(email, `You've been paid — ${payout} · ${customerShort} · ${ref}`, renderNotificationEmail({
         tone: 'success', badge: 'Payment', greeting: await hi(pp.user_id),
@@ -170,7 +172,7 @@ async function handlePaymentCaptured(record: Record<string, any>, oldRecord: Rec
           { label: 'Job amount', value: total },
           { label: `Servios commission (${ratePct}%)`, value: `−${poundsFromCents(commission)}` },
           { label: 'Your payout', value: payout },
-          ...(connected ? [{ label: 'Clears to bank', value: escapeHtml(ukDate(clears.toISOString().slice(0, 10))) }] : []),
+          ...(connected ? [{ label: 'Sent to your bank', value: escapeHtml(ukDate(clears.toISOString().slice(0, 10))) }] : []),
           ...(ref ? [{ label: 'Reference', value: escapeHtml(ref) }] : []),
           ...(vatNumber ? [{ label: 'Servios VAT number', value: escapeHtml(vatNumber) }] : []),
         ],

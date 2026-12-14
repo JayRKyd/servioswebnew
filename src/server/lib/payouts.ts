@@ -6,6 +6,7 @@ import { renderNotificationEmail, greetingFor, escapeHtml, poundsFromCents, ukDa
 import { getSettings } from './settings'
 import { syncProviderShare, payoutTermsFor, PAYMENT_COLUMNS, type PayoutDelayReason } from './payments'
 import { OPEN_STATUSES } from './disputes'
+import { payoutHealth, payoutDueOn, type PayoutHealth } from './bank-payouts'
 
 /**
  * Admin payout oversight. A captured payment's provider share is in one of:
@@ -15,7 +16,7 @@ import { OPEN_STATUSES } from './disputes'
  *   paid_out  — reached the provider (Stripe payout past clearing, or a
  *               manual payout the team recorded)
  */
-export type PayoutState = 'held' | 'owed' | 'clearing' | 'paid_out' | 'refunded' | 'charged_back'
+export type PayoutState = 'held' | 'owed' | 'clearing' | 'paid_out' | 'refunded' | 'charged_back' | 'payout_failed'
 
 /** What Servios has in Stripe right now. A transfer to a provider comes out
  *  of "available", so this is what limits "Transfer via Stripe". */
@@ -53,6 +54,10 @@ export interface PayoutRow {
   disputeNumber: string | null
   /** The open hold is a bank chargeback, not a customer problem report */
   chargeback: boolean
+  /** Bank payout sent by Servios: when, and what Stripe said about it */
+  bankPaidAt: string | null
+  bankStatus: string | null
+  bankError: string | null
 }
 
 export interface ProviderPayouts {
@@ -76,9 +81,9 @@ export interface ProviderPayouts {
   payments: PayoutRow[]
 }
 
-export async function loadPayouts(): Promise<{ providers: ProviderPayouts[]; totals: { owed: number; held: number; clearing: number; paidOut: number; commission: number; commissionAtRisk: number; owedConnected: number }; balance: { available: number; pending: number } | null }> {
+export async function loadPayouts(): Promise<{ providers: ProviderPayouts[]; totals: { owed: number; held: number; clearing: number; paidOut: number; commission: number; commissionAtRisk: number; owedConnected: number }; balance: { available: number; pending: number } | null; health: PayoutHealth }> {
   const settings = await getSettings()
-  const [{ data: payments, error }, { data: disputes }, { data: lostCb }, balance] = await Promise.all([
+  const [{ data: payments, error }, { data: disputes }, { data: lostCb }, balance, health] = await Promise.all([
     supabase.from('payments')
       .select(`${PAYMENT_COLUMNS}, payout_method, payout_reference, released_by, booking:bookings!inner(id, booking_number, provider_id, customer_id, scheduled_date, service:services(title))`)
       .in('payment_status', ['succeeded', 'partially_refunded', 'refunded'])
@@ -87,7 +92,15 @@ export async function loadPayouts(): Promise<{ providers: ProviderPayouts[]; tot
     supabase.from('disputes').select('booking_id, dispute_number, held_amount, source').in('status', OPEN_STATUSES as unknown as string[]),
     supabase.from('disputes').select('booking_id, dispute_number').eq('resolution_type', 'chargeback_lost'),
     platformBalance(),
+    payoutHealth(),
   ])
+  // Bank-payout columns are read on their own so a database without them still loads
+  const bank: Record<string, { payout_due_on: string | null; bank_paid_at: string | null; bank_payout_status: string | null; bank_payout_error: string | null }> = {}
+  {
+    const ids = (payments ?? []).map((p: any) => p.id)
+    const { data: extra } = ids.length ? await supabase.from('payments').select('id, payout_due_on, bank_paid_at, bank_payout_status, bank_payout_error').in('id', ids) : { data: [] as any[] }
+    for (const e of (extra ?? []) as any[]) bank[e.id] = e
+  }
   const lostByBooking: Record<string, string> = Object.fromEntries((lostCb ?? []).map(d => [d.booking_id, d.dispute_number]))
   if (error) throw error
 
@@ -147,8 +160,11 @@ export async function loadPayouts(): Promise<{ providers: ProviderPayouts[]; tot
     // The clearing delay runs from when the money reached the provider's
     // Stripe balance — for someone who connected their bank later, that is
     // the transfer date, not the day the customer paid
-    const clearingFrom = [p.captured_at, p.released_at].filter(Boolean).map((x: string) => new Date(x).getTime())
-    const clearsOn = clearingFrom.length ? new Date(Math.max(...clearingFrom) + prov.payoutDelayDays * 86_400_000) : null
+    // The day the daily check sends this to the bank: stamped on the payment
+    // when it was transferred, else worked out from the provider's delay today
+    const bk = bank[p.id]
+    const dueOn = bk?.payout_due_on ?? payoutDueOn(p.captured_at, prov.payoutDelayDays)
+    const clearsOn = dueOn ? new Date(`${dueOn}T12:00:00Z`) : null
     const lostNumber = lostByBooking[p.booking_id] ?? null
     const manual = !!p.payout_method && p.payout_method !== 'stripe'
 
@@ -156,7 +172,9 @@ export async function loadPayouts(): Promise<{ providers: ProviderPayouts[]; tot
     if (net <= 0 && refunded >= gross) state = lostNumber ? 'charged_back' : 'refunded'
     else if (held > 0) state = 'held'
     else if (manual) state = 'paid_out'
-    else if (connected && transferred >= net && net > 0) state = clearsOn && clearsOn.getTime() > Date.now() ? 'clearing' : 'paid_out'
+    else if (connected && transferred >= net && net > 0) {
+      state = bk?.bank_paid_at ? 'paid_out' : bk?.bank_payout_status === 'failed' ? 'payout_failed' : 'clearing'
+    }
     else state = 'owed'
 
     const row: PayoutRow = {
@@ -166,6 +184,7 @@ export async function loadPayouts(): Promise<{ providers: ProviderPayouts[]; tot
       gross, refunded, commission, net, held, transferred,
       releasedAt: p.released_at ?? null, payoutMethod: p.payout_method ?? null, payoutReference: p.payout_reference ?? null,
       clearsOn: clearsOn?.toISOString() ?? null, state, disputeNumber: hold?.number ?? lostNumber, chargeback: !!hold?.chargeback,
+      bankPaidAt: bk?.bank_paid_at ?? null, bankStatus: bk?.bank_payout_status ?? null, bankError: bk?.bank_payout_error ?? null,
     }
     prov.payments.push(row)
     // The bank has taken a charged-back payment away, so its commission is not
@@ -175,14 +194,14 @@ export async function loadPayouts(): Promise<{ providers: ProviderPayouts[]; tot
     const free = Math.max(0, net - held)
     if (state === 'held') { prov.held += held; totals.held += held; prov.owed += free; totals.owed += free }
     else if (state === 'owed') { prov.owed += net; totals.owed += net; if (connected) totals.owedConnected += net }
-    else if (state === 'clearing') { prov.clearing += net; totals.clearing += net }
+    else if (state === 'clearing' || state === 'payout_failed') { prov.clearing += net; totals.clearing += net }
     else if (state === 'paid_out') { prov.paidOut += net; totals.paidOut += net }
   }
 
   const providers = Object.values(byProvider)
     .filter(p => p.payments.length > 0)
     .sort((a, b) => (b.owed + b.held) - (a.owed + a.held) || a.name.localeCompare(b.name))
-  return { providers, totals, balance }
+  return { providers, totals, balance, health }
 }
 
 /** Tell a provider that money owed from earlier jobs has now been sent to
