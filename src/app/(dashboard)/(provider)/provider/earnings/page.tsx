@@ -143,7 +143,8 @@ export default function ProviderEarningsPage() {
           customerAvatar: cp?.profile_image_url ?? null,
           date: b?.scheduled_date ?? null, capturedAt: p.captured_at ?? null,
           gross, refunded, commission, net, held, holdKind: held > 0 ? kindByBooking[p.booking_id] ?? 'report' : null, transferred, paidOutManually, state, clearsOn,
-          bankPaidAt: bk?.bank_paid_at ?? null,
+          // paid by Stripe's own schedule before Servios took payouts over: we know it went, not the day
+          bankPaidAt: bk?.bank_payout_status === 'paid_before_switch' ? null : bk?.bank_paid_at ?? null,
           isEmergency: !!b?.is_emergency,
         }
       }))
