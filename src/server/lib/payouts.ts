@@ -220,7 +220,7 @@ async function notifyTransferred(providerProfileId: string, movedPence: number, 
   })
   const { data: u } = await supabase.auth.admin.getUserById(pp.user_id)
   if (!u?.user?.email) return
-  await sendEmail(u.user.email, `${amount} is on its way to your bank`, renderNotificationEmail({
+  await sendEmail(u.user.email, `${amount} sent to your Stripe balance — clears to your bank ${arrives}`, renderNotificationEmail({
     tone: 'success', badge: 'Payment', greeting: greetingFor(pp.first_name),
     heading: `${amount} sent to your Stripe balance`,
     body: `Servios has sent you the money owed for ${jobs} job${jobs === 1 ? '' : 's'} you completed before your bank was connected. It is in your Stripe balance now and clears to your bank around <strong>${escapeHtml(arrives)}</strong>, after the ${delay}-day clearing period.`,

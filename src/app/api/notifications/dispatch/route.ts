@@ -220,7 +220,7 @@ async function handleBookingInsert(record: Record<string, any>) {
   if (!record.provider_id) return
 
   const [{ data: pp }, { data: cp }, { data: svc }] = await Promise.all([
-    supabase.from('provider_profiles').select('user_id').eq('id', record.provider_id).maybeSingle(),
+    supabase.from('provider_profiles').select('user_id, stripe_account_status').eq('id', record.provider_id).maybeSingle(),
     supabase.from('customer_profiles').select('user_id, first_name, last_name, profile_image_url').eq('id', record.customer_id).maybeSingle(),
     record.service_id
       ? supabase.from('services').select('title, duration_minutes').eq('id', record.service_id).maybeSingle()
@@ -260,12 +260,19 @@ async function handleBookingInsert(record: Record<string, any>) {
       tone: 'action', badge: 'Reply needed', greeting: await hi(pp.user_id),
       noteLabel: `Note from ${customerName}`,
       heading: `New ${emergency}booking request`,
+      // A paid job can only be accepted with a connected bank: say so up front
+      body: Number(record.total_amount) > 0 && pp.stripe_account_status !== 'active'
+        ? 'Before you can accept this job you’ll need to <strong>connect your bank account</strong>, which is how Servios pays you. It takes about five minutes and the request will wait for you.'
+        : undefined,
       person: { name: customerName, avatarUrl: cp?.profile_image_url ?? null, meta: 'Customer' },
       details,
       note: record.customer_notes ? escapeHtml(String(record.customer_notes)) : undefined,
       ctaLabel: 'Accept or decline',
       ctaPath: `/provider/bookings/${record.id}`,
-      secondaryCtas: [{ label: 'Message customer', path: chatPath }],
+      secondaryCtas: [
+        ...(Number(record.total_amount) > 0 && pp.stripe_account_status !== 'active' ? [{ label: 'Connect bank account', path: '/provider/payouts' }] : []),
+        { label: 'Message customer', path: chatPath },
+      ],
       preheader: `${customerName} — ${service}, ${when}${price ? `, ${price}` : ''}`,
     })
   )
@@ -487,7 +494,8 @@ async function handleMessageInsert(record: Record<string, any>): Promise<string>
     .gte('created_at', windowStart)
     .neq('id', record.id)
     .limit(1)
-  if (recent && recent.length > 0) return 'throttled'
+  // An offer always gets its own email, even mid-conversation
+  if (recent && recent.length > 0 && record.message_type !== 'offer_sent') return 'throttled'
 
   const sender = await personFor(record.sender_id)
   const preview = String(record.message_text ?? '').slice(0, 120)
@@ -498,6 +506,22 @@ async function handleMessageInsert(record: Record<string, any>): Promise<string>
 
   const email = await emailForUser(recipient)
   if (!email) return 'no-email-address'
+  const md = (record.metadata ?? {}) as { offer_id?: string; title?: string; total_cents?: number }
+  if (record.message_type === 'offer_sent' && md.offer_id) {
+    const price = poundsFromCents(Number(md.total_cents ?? 0))
+    const offerTitle = escapeHtml(String(md.title ?? 'Job offer'))
+    return await sendEmail(email, `New offer from ${sender.name} — ${price} · ${String(md.title ?? 'Job offer')}`, renderNotificationEmail({
+      tone: 'action', badge: 'Offer to review', greeting: await hi(recipient),
+      heading: `${escapeHtml(sender.name)} sent you an offer`,
+      body: `Open it to see the full breakdown, then accept or decline. Nothing is charged when you accept: your card is only authorised after that, and charged when you confirm the work is done.`,
+      person: { ...sender, name: escapeHtml(sender.name) },
+      details: [{ label: 'Job', value: offerTitle }, { label: 'Price', value: price }],
+      ctaLabel: 'View offer',
+      ctaPath: `/messages/${record.conversation_id}/offer/${md.offer_id}`,
+      secondaryCtas: [{ label: 'Open the chat', path: `/messages/${record.conversation_id}` }],
+      preheader: `${price} for ${String(md.title ?? 'the job')}`,
+    }))
+  }
   return await sendEmail(email, `New message from ${sender.name}`, renderNotificationEmail({
     tone: 'info', greeting: await hi(recipient),
     noteLabel: `${escapeHtml(sender.name)} wrote`,
@@ -524,19 +548,23 @@ async function handleQuoteInvite(record: Record<string, any>) {
   // The title already carries the area ("Plumbing — North London"), so only
   // append it when it isn't there — "…North London in North London" read badly
   const areaSuffix = qr.area && !String(qr.title).includes(qr.area) ? ` in ${escapeHtml(qr.area)}` : ''
+  const { data: quoteProv } = await supabase.from('provider_profiles').select('stripe_account_status').eq('user_id', record.provider_id).maybeSingle()
+  const needsBankForQuote = !!quoteProv && quoteProv.stripe_account_status !== 'active'
   await sendEmail(email, `New quote request — ${qr.title}`, renderNotificationEmail({
     tone: 'action', badge: 'Quote requested', greeting: await hi(record.provider_id),
     noteLabel: 'The customer wrote',
     heading: 'New quote request',
-    body: `A customer is looking for <strong>${escapeHtml(qr.title)}</strong>${areaSuffix}. Send your price before other pros do.`,
+    body: needsBankForQuote
+      ? `A customer is looking for <strong>${escapeHtml(qr.title)}</strong>${areaSuffix}. To send a price you’ll first need to <strong>connect your bank account</strong>, which is how Servios pays you. It takes about five minutes.`
+      : `A customer is looking for <strong>${escapeHtml(qr.title)}</strong>${areaSuffix}. Send your price before other pros do.`,
     details: [
       { label: 'Request', value: escapeHtml(qr.title) },
       ...(qr.area ? [{ label: 'Area', value: escapeHtml(qr.area) }] : []),
     ],
     note: qr.description ? escapeHtml(String(qr.description)).replace(/\n/g, '<br>') : undefined,
-    ctaLabel: 'Respond with your price',
-    ctaPath: `/provider/quotes/${qr.id}`,
-    secondaryCtas: [{ label: 'All quote requests', path: '/provider/quotes' }],
+    ctaLabel: needsBankForQuote ? 'Connect bank account' : 'Respond with your price',
+    ctaPath: needsBankForQuote ? '/provider/payouts' : `/provider/quotes/${qr.id}`,
+    secondaryCtas: [...(needsBankForQuote ? [{ label: 'View the request', path: `/provider/quotes/${qr.id}` }] : []), { label: 'All quote requests', path: '/provider/quotes' }],
     preheader: `${qr.title} — respond with your price`,
   }))
 }

@@ -406,7 +406,7 @@ export default function ConversationPage() {
       <div className="hidden lg:flex w-[360px] flex-col border-l border-gray-100 bg-white overflow-y-auto">
         <JobOfferPanel
           conversationId={conversationId}
-          conversation={conversation}
+          conversation={conversation && !conversation.booking && linkedBooking ? { ...conversation, booking: linkedBooking } : conversation}
           offer={offer}
           isProvider={isProvider}
           onOfferAction={(action) => {

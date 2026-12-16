@@ -415,6 +415,19 @@ export async function capturePayment(bookingId: string): Promise<PaymentRow | nu
     if (b?.provider_id) await refreshProviderPayoutDelay(b.provider_id)
   } catch (e) {
     console.error('provider transfer after capture failed (will retry on next sync):', e)
+    // The customer has been charged but the provider's share did not move.
+    // It shows as "Owed" on admin Payouts; make sure someone looks.
+    try {
+      const { alertAdmins } = await import('./bank-payouts')
+      const { data: bk } = await supabase.from('bookings').select('booking_number').eq('id', bookingId).maybeSingle()
+      const why = e instanceof Error ? e.message : String(e)
+      await alertAdmins(
+        `Provider transfer failed — ${bk?.booking_number ?? 'a booking'}`,
+        'A provider’s share was not transferred',
+        `The customer’s payment for ${escapeHtml(String(bk?.booking_number ?? 'this booking'))} was taken, but sending the provider’s share to their Stripe balance failed: ${escapeHtml(why.slice(0, 300))} It is listed as Owed on the Payouts page. Use “Transfer via Stripe” there once the cause is fixed.`,
+        [{ label: 'Booking', value: escapeHtml(String(bk?.booking_number ?? '—')) }, { label: 'Provider share', value: poundsFromCents(Number(updated?.provider_payout_amount ?? payment.provider_payout_amount ?? 0)) }],
+      )
+    } catch (alertError) { console.error('transfer-failure alert failed:', alertError) }
   }
   return updated
 }
@@ -850,7 +863,14 @@ export async function applyStripeEvent(event: Stripe.Event): Promise<string> {
         .eq('stripe_account_id', account.id)
         .select('id')
         .maybeSingle()
-      if (pp?.id && status === 'active') await refreshProviderPayoutDelay(pp.id)
+      if (pp?.id && status === 'active') {
+        await refreshProviderPayoutDelay(pp.id)
+        // Servios controls when this account pays out, from the moment it is ready
+        try {
+          const { ensureManualPayouts } = await import('./bank-payouts')
+          await ensureManualPayouts(pp.id, account.id)
+        } catch (e) { console.error('switching a new account to manual payouts failed (the daily check will retry):', e) }
+      }
       return `account ${status}`
     }
     case 'payout.paid':

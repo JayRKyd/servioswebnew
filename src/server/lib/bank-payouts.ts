@@ -77,7 +77,7 @@ async function tellProviderSent(userId: string, firstName: string | null, amount
 }
 
 /** Tell every admin, by bell and email, that something needs looking at. */
-async function alertAdmins(subject: string, heading: string, body: string, details: { label: string; value: string }[]) {
+export async function alertAdmins(subject: string, heading: string, body: string, details: { label: string; value: string }[]) {
   const admins = await adminUsers()
   await Promise.all(admins.map(a => supabase.from('notifications').insert({
     user_id: a.id, notification_type: 'payout_problem', title: subject, body: body.replace(/<[^>]+>/g, ''), data: { href: '/admin/payouts' },
@@ -174,6 +174,22 @@ async function processProvider(pp: { id: string; user_id: string; first_name: st
     }
   }
   return result
+}
+
+/** A newly connected provider goes onto manual payouts straight away, so
+ *  Stripe never pays them on its own schedule. Only for an account with
+ *  nothing transferred yet: one that already holds or was paid money is taken
+ *  over by the daily check, which reconciles what Stripe has already paid.
+ *  If this fails the daily check does the same job and reports the failure. */
+export async function ensureManualPayouts(providerProfileId: string, stripeAccountId: string): Promise<'manual' | 'left for the daily check'> {
+  const { count } = await supabase.from('payments').select('id, booking:bookings!inner(provider_id)', { count: 'exact', head: true })
+    .eq('booking.provider_id', providerProfileId).gt('transferred_amount', 0)
+  if ((count ?? 0) > 0) return 'left for the daily check'
+  const account = await stripe.accounts.retrieve(stripeAccountId)
+  if (account.settings?.payouts?.schedule?.interval !== 'manual') {
+    await stripe.accounts.update(stripeAccountId, { settings: { payouts: { schedule: { interval: 'manual' } } } })
+  }
+  return 'manual'
 }
 
 export interface RunSummary {

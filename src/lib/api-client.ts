@@ -20,7 +20,8 @@ export async function apiClient<T = any>(
     const json = await res.json().catch(() => ({}))
 
     if (!res.ok) {
-      return { data: null, error: json?.message ?? `Request failed (${res.status})` }
+      // The API answers errors as { error }; older routes used { message }
+      return { data: null, error: json?.message ?? json?.error ?? `Request failed (${res.status})` }
     }
 
     return { data: json as T, error: null }

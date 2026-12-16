@@ -1,6 +1,7 @@
 'use client'
 import { useState } from 'react'
 import { useParams, useRouter } from 'next/navigation'
+import Link from 'next/link'
 import { apiClient } from '@/lib/api-client'
 import { formatCurrency } from '@/lib/utils'
 import { UKDateInput } from '@/components/shared/UKDateInput'
@@ -77,7 +78,15 @@ export default function NewOfferPage() {
       </div>
 
       {error && (
-        <div className="rounded-xl bg-red-50 px-4 py-3 text-sm text-red-600 ring-1 ring-red-200">{error}</div>
+        /bank account/i.test(error) ? (
+          <div className="rounded-xl border border-amber-300 bg-amber-50 px-4 py-3">
+            <p className="text-sm font-semibold text-amber-900">Connect your bank account to send an offer</p>
+            <p className="mt-0.5 text-xs text-amber-800">Servios pays you through Stripe the moment the customer confirms the work, so a connected bank account is needed before you can price a paid job. It takes about five minutes; your offer will still be here.</p>
+            <Link href="/provider/payouts" className="mt-2 inline-block rounded-lg bg-amber-600 px-3.5 py-1.5 text-xs font-semibold text-white hover:bg-amber-700">Connect bank account</Link>
+          </div>
+        ) : (
+          <div className="rounded-xl bg-red-50 px-4 py-3 text-sm text-red-600 ring-1 ring-red-200">{error}</div>
+        )
       )}
 
       {/* Job title */}

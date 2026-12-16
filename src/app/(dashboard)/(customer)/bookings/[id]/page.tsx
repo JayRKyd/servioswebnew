@@ -319,6 +319,10 @@ export default function CustomerBookingDetailPage() {
   // The customer confirms only after the provider has marked the job complete
   // (client, Round 6) and only once the card is authorised
   const awaitingConfirmation = booking.status === 'completed' && !booking.customer_confirmed_at
+  // Who ended it, for the cancelled / declined panel
+  const cancelledByProvider = !!booking.cancelled_by && booking.cancelled_by === booking.provider_profile?.user_id
+  const cancelledByMe = !!booking.cancelled_by && booking.cancelled_by === booking.customer_profile?.user_id
+  const providerFirst = booking.provider_profile?.business_name?.trim() || titleCase(booking.provider_profile?.first_name ?? '') || 'Your provider'
   const canConfirm = awaitingConfirmation && paidUp && !disputeState.hasOpenDispute
   const canPay = Number(booking.total_amount) > 0 && !checkout
     && (['accepted', 'in_progress'].includes(booking.status) || awaitingConfirmation)
@@ -439,10 +443,22 @@ export default function CustomerBookingDetailPage() {
                   <div className="rounded-lg bg-gray-50 border border-gray-200 px-4 py-3 flex items-start gap-3">
                     <Lock size={16} className="mt-0.5 shrink-0 text-gray-400" />
                     <div>
-                      <p className="text-[13px] font-semibold text-gray-700">Nothing charged</p>
+                      <p className="text-[13px] font-semibold text-gray-700">
+                        {booking.status === 'rejected' ? `${providerFirst} declined this request`
+                          : cancelledByProvider ? `${providerFirst} cancelled this booking`
+                          : cancelledByMe ? 'You cancelled this booking'
+                          : booking.cancelled_by ? 'Servios support cancelled this booking' : 'Booking cancelled'}
+                        {' '}— nothing charged
+                      </p>
+                      {booking.cancellation_reason && (
+                        <p className="text-[12px] text-gray-700 mt-1"><span className="font-medium">Reason given:</span> “{booking.cancellation_reason}”</p>
+                      )}
                       <p className="text-[12px] text-gray-500 mt-0.5">
                         {ps === 'cancelled' ? 'The hold on your card has been released. A pending amount can take a few days to disappear from your statement.' : 'No payment was taken for this booking.'}
                       </p>
+                      {(cancelledByProvider || booking.status === 'rejected') && (
+                        <Link href="/search" className="mt-2 inline-block rounded-lg bg-primary px-3.5 py-1.5 text-xs font-semibold text-white hover:bg-primary-dark">Find another provider</Link>
+                      )}
                     </div>
                   </div>
                 )
